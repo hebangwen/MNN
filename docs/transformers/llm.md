@@ -116,6 +116,39 @@
 
 ---
 
+### MoE 专家卸载
+
+对于使用 4 位或 8 位量化 `IndexedLinear` 的 MoE 模型，专家卸载可以只在内存中缓存部分专家，按路由结果从磁盘读入缺失的权重。首次加载需要独立的原始权重文件、可写的模型目录和足够的磁盘空间。引擎会在模型旁生成带有 `.expert-offload` 的后端专用文件，后续加载时复用兼容的文件。请保留原始权重，以便模型、后端或权重布局变化后重新生成。
+
+卸载只作用于语言主图中的专家权重。模型可以同时使用逐层嵌入（PLE）、n-gram PLE 或独立的多模态模块。以 Qwen4 MoE 为例，复用专家缓存时仍需保留 `llm_config.json` 中 `ple_ngram` 指定的权重和量化参数文件，这些文件不计入专家缓存预算。
+
+编译 LLM 时添加 `-DMNN_EXPERT_STREAMING=ON`，并选择 `-DMNN_METAL=ON` 或 `-DMNN_OPENCL=ON -DMNN_OPENCL_SIZE_CUT=OFF`。该功能依赖 POSIX 文件 I/O 和磁盘缓存。显式开启后，如果构建、后端或模型不支持卸载，加载会失败。
+
+将以下字段合入模型的 `config.json`。使用 OpenCL Buffer 时将 `backend_type` 改为 `"opencl"`。
+
+```json
+{
+    "backend_type": "metal",
+    "expert_offload": true,
+    "expert_offload_budget_mb": 1024,
+    "expert_io_threads": 7
+}
+```
+
+| 配置 | 默认值 | 说明 |
+|---|---|---|
+| `expert_offload` | `false` | 开启专家权重卸载。 |
+| `expert_offload_budget_mb` | `0` | 专家槽位总预算，单位 MiB。省略或为 0 时通常为 1024 MiB，iOS 报告可用内存大于 0 且低于 4608 MiB 时为 768 MiB。负值无效。 |
+| `expert_io_threads` | `7` | 后台读盘线程数。非正数使用默认值，超过 64 时加载失败。 |
+| `expert_prefetch_top_k` | `4` | 仅 Metal。预测路由时最多预取的专家数，上限为模型的 TopK。非正数关闭预测预取。 |
+| `expert_prefetch_min_layer` | `3` | 仅 Metal。允许预测预取的最小层编号，从 0 开始。 |
+
+**Metal** 按单次执行的 token 数选择缓存容量。达到 128 tokens 时，Prefill 的槽位预算取 512 MiB 和配置总预算中的较小值。若一大一小两个槽位合计超出该值，Gate/Up 和 Down 轮流使用同一个大槽位池。若单个大槽位本身超过 512 MiB，允许保留一个完整大槽位。配置总预算连一个大槽位都放不下时，加载返回 `OUT_OF_MEMORY`。短于 128 tokens 的追问和 Decode 保留已有缓存，缺失时按需扩容到配置总预算。
+
+**OpenCL Buffer** 使用固定数量的槽位，按主机暂存和设备权重各一份计算容量。部分 Mali 设备可直接映射权重缓冲区。OpenCL 不支持 Image 模式的专家卸载、Metal 的静态权重映射和预测预取。
+
+槽位预算不包含 KV 缓存、其他模型权重和计算临时缓冲区，进程内存占用可能高于配置值。
+
 ### **Android Hexagon 后端**
 
 Hexagon 后端用于在支持 Qualcomm HTP/cDSP 的 Android 设备上运行 LLM。当前 LLM Hexagon 路径只支持
@@ -600,7 +633,7 @@ node llm_demo.js ~/qwen2.0_1.5b/config.json ~/qwen2.0_1.5b/prompt.txt
 
   - sampler_type: 使用的采样器种类，默认为`mixed`。可选值见上表。
   - mixed_samplers: 当`sampler_type`为`mixed`时有效，默认为`["topK", "tfs", "typical", "topP", "min_p", "temperature"]`，模型计算得到的logits会依次经过这些采样器处理。
-  - temperature: 温度参数，用于`temperature`/`topP`/`minP`/`tfs`/`typical`采样中的softmax计算，默认为1.0。值越大输出越随机，值越小输出越确定。
+  - temperature: 温度参数，用于`temperature`/`topK`/`topP`/`minP`/`tfs`/`typical`采样，以及`penalty_sampler`为`temperature`时的`penalty`采样中的softmax计算，默认为1.0。值越大输出越随机，值越小输出越确定。
   - top_k/topK: Top-K采样的K值，保留概率最大的K个token，默认为40。（支持`top_k`或`topK`两种写法，优先读取`top_k`）
   - top_p/topP: Top-P采样的P值，保留累积概率达到P的最小token集合，默认为0.9。（支持`top_p`或`topP`两种写法，优先读取`top_p`）
   - min_p/minP: Min-P采样的P值，丢弃概率低于P的token，默认为0.1。（支持`min_p`或`minP`两种写法，优先读取`min_p`）

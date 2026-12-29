@@ -59,21 +59,19 @@ static void q31_dequant_ref(const uint8_t* src, float* dst, float scale, float z
     }
 }
 
-void DiskEmbedding::seek_read(uint8_t* dst, size_t size, size_t offset) {
+bool DiskEmbedding::seek_read(uint8_t* dst, size_t size, size_t offset) {
     if (mSource.data) {
-        if (offset <= mSource.size && size <= mSource.size - offset) {
-            memcpy(dst, mSource.data + offset, size);
-        } else {
-            memset(dst, 0, size);
-            MNN_ERROR("Embedding read exceeds resource bounds.\n");
+        if (offset > mSource.size || size > mSource.size - offset) {
+            return false;
         }
-        return;
+        memcpy(dst, mSource.data + offset, size);
+        return true;
     }
-    mFile->offset(offset);
-    mFile->read((char*)dst, size);
+    return mFile && offset <= INT64_MAX && size <= INT64_MAX && mFile->offset(offset) == 0 &&
+           mFile->read(reinterpret_cast<char*>(dst), size);
 }
 
-DiskEmbedding::DiskEmbedding(const std::shared_ptr<LlmConfig>& config, std::string fileName, int hiddenSize, std::vector<int64_t> quant_info) {
+DiskEmbedding::DiskEmbedding(const std::shared_ptr<LlmConfig>& config, std::string fileName, int hiddenSize, std::vector<int64_t> quant_info, const std::string& tiedLocator) {
     auto open = [&](const std::string& path) {
         mSource = config->resource(path);
         if (!mSource.data) {
@@ -83,7 +81,11 @@ DiskEmbedding::DiskEmbedding(const std::shared_ptr<LlmConfig>& config, std::stri
     // External positional list (e.g. ple_quant) takes precedence; otherwise read structured form from config.
     LlmConfig::TieEmbeddingsInfo info =
         quant_info.size() >= 5 ? LlmConfig::parseTieEmbeddings(quant_info) : config->tie_embeddings_info();
-    mHiddenSize        = hiddenSize > 0 ? hiddenSize : config->hidden_size();
+    const int dimension = hiddenSize > 0 ? hiddenSize : config->hidden_size();
+    if (dimension <= 0) {
+        return;
+    }
+    mHiddenSize = dimension;
     if (hiddenSize > 0 && !fileName.empty() && quant_info.empty()) {
         // PLE bf16 path
         mTokenSize = mHiddenSize * sizeof(int16_t);
@@ -101,9 +103,18 @@ DiskEmbedding::DiskEmbedding(const std::shared_ptr<LlmConfig>& config, std::stri
         } else {
             fileName = config->llm_weight();
         }
-        open(fileName);
-        if (!valid()) {
+        if (mWeightOffset != 0 && !tiedLocator.empty()) {
+            mSource.path = tiedLocator;
+            mFile.reset(new FileLoader(tiedLocator.c_str(), true));
+        } else {
+            open(fileName);
+        }
+        if (!mSource.valid() || (!mSource.data && (!mFile || !mFile->valid()))) {
             MNN_ERROR("Failed to open embedding resource: %s\n", fileName.c_str());
+            return;
+        }
+        if (mWeightOffset < 0 || mQuantBlock < 0 ||
+            (mQuantBit != 2 && mQuantBit != 3 && mQuantBit != 4 && mQuantBit != 8 && mQuantBit != 16)) {
             return;
         }
         mTokenSize = mHiddenSize * mQuantBit / 8;
@@ -124,37 +135,36 @@ DiskEmbedding::DiskEmbedding(const std::shared_ptr<LlmConfig>& config, std::stri
             } else {
                 mDequantFunc = q21_dequant_ref;
             }
-            auto a_offset = info.alpha_offset;
-            auto alpha_size_disk = info.alpha_size;
-            size_t oc = (a_offset - mWeightOffset) * 8 / mQuantBit / mHiddenSize;
-
-            // Always store alpha internally as fp32; if disk format is fp16, decode on load.
+            const auto a_offset = info.alpha_offset;
+            const auto alpha_size_disk = info.alpha_size;
             const size_t alphaElemBytes = alphaIsFp16 ? sizeof(uint16_t) : sizeof(float);
+            if (a_offset <= mWeightOffset || alpha_size_disk <= 0 || !mTokenSize || !mBlockNum ||
+                mHiddenSize % mQuantBlock || (mQuantBlock * mQuantBit) % 8 ||
+                a_offset > SIZE_MAX || uint64_t(alpha_size_disk) > SIZE_MAX ||
+                (a_offset - mWeightOffset) % mTokenSize || alpha_size_disk % alphaElemBytes) {
+                return;
+            }
+            mQuantRows = (a_offset - mWeightOffset) / mTokenSize;
             const size_t alphaElems = alpha_size_disk / alphaElemBytes;
-            const size_t alphaSizeFp32 = alphaElems * sizeof(float);
-            mAlpha.reset(new uint8_t[alphaSizeFp32]);
-            if (alphaIsFp16) {
-                std::vector<uint16_t> tmp(alphaElems);
-                seek_read(reinterpret_cast<uint8_t*>(tmp.data()), alpha_size_disk, a_offset);
-                auto src = reinterpret_cast<half_float::half*>(tmp.data());
-                auto dst = reinterpret_cast<float*>(mAlpha.get());
-                for (size_t i = 0; i < alphaElems; ++i) {
-                    dst[i] = float(src[i]);
-                }
-            } else {
-                seek_read(mAlpha.get(), alpha_size_disk, a_offset);
+            if (alphaElems > SIZE_MAX / sizeof(float) || mQuantRows > alphaElems / mBlockNum) {
+                return;
+            }
+            const size_t scales = mQuantRows * mBlockNum;
+            const bool symmetric = alphaElems == scales;
+            if (!symmetric && (alphaElems % 2 || alphaElems / 2 != scales)) {
+                return;
             }
             mOffset = -(1 << (mQuantBit - 1));
-            if (alphaSizeFp32 == sizeof(float) * mBlockNum * oc) {
-                mAsymc = false;
-            } else {
-                MNN_ASSERT(alphaSizeFp32 == 2 * sizeof(float) * mBlockNum * oc);
-                mAsymc = true;
-                auto alphaPtr = (float*)mAlpha.get();
-                for (int i=0; i<mBlockNum * oc; ++i) {
-                    alphaPtr[2*i] = alphaPtr[2*i] + alphaPtr[2*i+1] * mOffset;
-                }
+            mAsymc = !symmetric;
+            // Read only the requested token's scales and optional zero points.
+            if (uint64_t(alpha_size_disk) > SIZE_MAX - size_t(a_offset)) {
+                return;
             }
+            mHasQuantAlpha = true;
+            mAlphaIsFp16 = alphaIsFp16;
+            mAlphaOffset = a_offset;
+            mAlphaTokenBytes = static_cast<size_t>(mBlockNum) * (mAsymc ? 2 : 1) * alphaElemBytes;
+            mAlpha.reset(new uint8_t[mAlphaTokenBytes]);
         }
     } else {
         if (fileName.empty()) {
@@ -163,84 +173,132 @@ DiskEmbedding::DiskEmbedding(const std::shared_ptr<LlmConfig>& config, std::stri
         mTokenSize = mHiddenSize * sizeof(int16_t);
         open(fileName);
     }
-    if (!valid()) {
+    if (!mTokenSize || !mSource.valid() || (!mSource.data && (!mFile || !mFile->valid()))) {
         MNN_ERROR("Failed to open embedding file!\n");
+        return;
     }
     mWeight.reset(new uint8_t[mTokenSize]);
 }
 
-void DiskEmbedding::embedding(const std::vector<int>& input_ids, float* dst) {
-    std::unordered_map<int, int> cache_tokens;
+bool DiskEmbedding::embedding(const std::vector<int>& input_ids, float* dst) {
+    if (!mWeight || !dst) {
+        return false;
+    }
+    auto readToken = [&](int token) {
+        if (token < 0 || uint64_t(mWeightOffset) > SIZE_MAX ||
+            size_t(token) > (SIZE_MAX - size_t(mWeightOffset)) / mTokenSize ||
+            (mAlpha && size_t(token) >= mQuantRows)) {
+            return false;
+        }
+        if (!seek_read(mWeight.get(), mTokenSize, size_t(mWeightOffset) + size_t(token) * mTokenSize)) {
+            return false;
+        }
+        return !mHasQuantAlpha || seek_read(mAlpha.get(), mAlphaTokenBytes, size_t(mAlphaOffset) + size_t(token) * mAlphaTokenBytes);
+    };
+    std::unordered_map<int, size_t> cache_tokens;
 #define TRY_CACHE_TOKEN \
     if (cache_tokens.find(token) != cache_tokens.end()) {\
-        int index = cache_tokens[token];\
+        size_t index = cache_tokens[token];\
         memcpy(dst + i * mHiddenSize, dst + index * mHiddenSize, mHiddenSize * sizeof(float));\
         continue;\
     } else {\
         cache_tokens.insert(std::make_pair(token, i));\
     }
 
-    if (mAlpha.get()) {
+    if (mHasQuantAlpha) {
         // quant
         if (mAsymc) {
             for (size_t i = 0; i < input_ids.size(); i++) {
-                size_t token = input_ids[i];
+                const int token = input_ids[i];
                 TRY_CACHE_TOKEN;
-                seek_read(mWeight.get(), mTokenSize, mWeightOffset + token * mTokenSize);
-                auto dptr      = dst + i * mHiddenSize;
-                auto alpha_ptr = reinterpret_cast<float*>(mAlpha.get()) + token * mBlockNum * 2;
-                for (int n = 0; n < mBlockNum; n++) {
-                    auto dst_ptr     = dptr + n * mQuantBlock;
-                    uint8_t* src_ptr = mWeight.get() + n * (mQuantBlock * mQuantBit / 8);
-                    float zero       = (alpha_ptr + n * 2)[0];
-                    float scale      = (alpha_ptr + n * 2)[1];
-                    mDequantFunc(src_ptr, dst_ptr, scale, zero, mQuantBlock);
+                if (!readToken(token)) {
+                    return false;
+                }
+                auto dptr = dst + i * mHiddenSize;
+                if (mAlphaIsFp16) {
+                    auto alpha_ptr = reinterpret_cast<const half_float::half*>(mAlpha.get());
+                    for (int n = 0; n < mBlockNum; n++) {
+                        auto dst_ptr     = dptr + n * mQuantBlock;
+                        uint8_t* src_ptr = mWeight.get() + n * (mQuantBlock * mQuantBit / 8);
+                        float min_val    = float(alpha_ptr[n * 2]);
+                        float scale      = float(alpha_ptr[n * 2 + 1]);
+                        float zero       = min_val + scale * mOffset;
+                        mDequantFunc(src_ptr, dst_ptr, scale, zero, mQuantBlock);
+                    }
+                } else {
+                    auto alpha_ptr = reinterpret_cast<const float*>(mAlpha.get());
+                    for (int n = 0; n < mBlockNum; n++) {
+                        auto dst_ptr     = dptr + n * mQuantBlock;
+                        uint8_t* src_ptr = mWeight.get() + n * (mQuantBlock * mQuantBit / 8);
+                        float scale      = alpha_ptr[n * 2 + 1];
+                        float zero       = alpha_ptr[n * 2] + scale * mOffset;
+                        mDequantFunc(src_ptr, dst_ptr, scale, zero, mQuantBlock);
+                    }
                 }
             }
         } else {
             for (size_t i = 0; i < input_ids.size(); i++) {
-                size_t token = input_ids[i];
+                const int token = input_ids[i];
                 TRY_CACHE_TOKEN;
-                seek_read(mWeight.get(), mTokenSize, mWeightOffset + token * mTokenSize);
-                auto dptr      = dst + i * mHiddenSize;
-                auto alpha_ptr = reinterpret_cast<float*>(mAlpha.get()) + token * mBlockNum;
-                for (int n = 0; n < mBlockNum; n++) {
-                    auto dst_ptr     = dptr + n * mQuantBlock;
-                    uint8_t* src_ptr = mWeight.get() + n * (mQuantBlock * mQuantBit / 8);
-                    float scale      = (alpha_ptr + n)[0];
-                    float zero       = mOffset * scale;
-                    mDequantFunc(src_ptr, dst_ptr, scale, zero, mQuantBlock);
+                if (!readToken(token)) {
+                    return false;
+                }
+                auto dptr = dst + i * mHiddenSize;
+                if (mAlphaIsFp16) {
+                    auto alpha_ptr = reinterpret_cast<const half_float::half*>(mAlpha.get());
+                    for (int n = 0; n < mBlockNum; n++) {
+                        auto dst_ptr     = dptr + n * mQuantBlock;
+                        uint8_t* src_ptr = mWeight.get() + n * (mQuantBlock * mQuantBit / 8);
+                        float scale      = float(alpha_ptr[n]);
+                        float zero       = mOffset * scale;
+                        mDequantFunc(src_ptr, dst_ptr, scale, zero, mQuantBlock);
+                    }
+                } else {
+                    auto alpha_ptr = reinterpret_cast<const float*>(mAlpha.get());
+                    for (int n = 0; n < mBlockNum; n++) {
+                        auto dst_ptr     = dptr + n * mQuantBlock;
+                        uint8_t* src_ptr = mWeight.get() + n * (mQuantBlock * mQuantBit / 8);
+                        float scale      = alpha_ptr[n];
+                        float zero       = mOffset * scale;
+                        mDequantFunc(src_ptr, dst_ptr, scale, zero, mQuantBlock);
+                    }
                 }
             }
         }
-        return;
+        return true;
     }
     if (mQuantBit == 16) {
         // FP16
         for (size_t i = 0; i < input_ids.size(); i++) {
-            size_t token = input_ids[i];
+            const int token = input_ids[i];
             TRY_CACHE_TOKEN;
-            seek_read(mWeight.get(), mTokenSize, mWeightOffset + token * mTokenSize);
+            if (!readToken(token)) {
+                return false;
+            }
             auto src = (half_float::half*)mWeight.get();
             auto dst_ptr = reinterpret_cast<float*>(dst + i * mHiddenSize);
             for (int j = 0; j < mHiddenSize; j++) {
                 dst_ptr[j] = src[j];
             }
         }
-        return;
+        return true;
     }
     // bf16
     for (size_t i = 0; i < input_ids.size(); i++) {
-        size_t token = input_ids[i];
+        const int token = input_ids[i];
         TRY_CACHE_TOKEN;
-        seek_read(mWeight.get(), mTokenSize, token * mTokenSize);
-        int16_t* dst_ptr = reinterpret_cast<int16_t*>(dst + i * mHiddenSize);
-        for (int j = 0; j < mHiddenSize; j++) {
-            dst_ptr[j * 2]     = 0;
-            dst_ptr[j * 2 + 1] = reinterpret_cast<int16_t*>(mWeight.get())[j];
+        if (!readToken(token)) {
+            return false;
+        }
+        const auto src = reinterpret_cast<const uint16_t*>(mWeight.get());
+        auto dst_ptr = dst + i * mHiddenSize;
+        for (size_t j = 0; j < mHiddenSize; ++j) {
+            const uint32_t bits = uint32_t(src[j]) << 16;
+            memcpy(dst_ptr + j, &bits, sizeof(bits));
         }
     }
 #undef TRY_CACHE_TOKEN
+    return true;
 }
 
 void NgramEmbedding::Rows::read(uint8_t* dst, size_t bytes, uint64_t offset) {

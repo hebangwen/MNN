@@ -17,6 +17,8 @@
 // overload of MTLGPUFamilyMetal3/MTLGPUFamilyMetal4 (not available in some environments)
 #define MTLGPUFamilyMetal3_MNN 5001
 #define MTLGPUFamilyMetal4_MNN 5002
+// overload of MTLGPUFamilyApple11 (not in SDKs older than 27)
+#define MTLGPUFamilyApple11_MNN 1011
 
 #define CHECK_IOS_UI_STATUS
 #if MNN_METAL_ENABLED
@@ -33,6 +35,11 @@
 #import "backend/metal/MetalConvolution1x1.hpp"
 #import "backend/metal/MetalRaster.hpp"
 #include "MetalShaderSource.hpp"
+#if defined(MNN_EXPERT_STREAMING)
+#import "backend/metal/MetalRoutePrefetch.hpp"
+#import "backend/metal/MetalExpertWeightCache.hpp"
+#include "core/IndexedLinearCommon.hpp"
+#endif
 #if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
 #import <UIKit/UIKit.h>
 #endif
@@ -302,6 +309,9 @@ MetalBackend::MetalBackend(const MetalRuntime* runtime, bool usefp16AsFp32, Back
 }
 
 MetalBackend::~MetalBackend() {
+#ifdef MNN_EXPERT_STREAMING
+    flushPendingExpert();
+#endif
     flushEncoder();
     // Pool chunks return to the runtime allocator here; wait so the next
     // backend's acquire never reuses memory still being written.
@@ -409,11 +419,198 @@ public:
     MemChunk chunk() override {
         return mBuffer;
     }
+    const BufferAllocator* allocator() const {
+        return mAllocator;
+    }
 private:
     MemChunk mBuffer;
     BufferAllocator* mAllocator;
     std::shared_ptr<BufferAllocator> mHoldAllocator;
 };
+#ifdef MNN_EXPERT_STREAMING
+namespace {
+class WeightBacking final : public BufferAllocator::Allocator {
+public:
+    struct Block {
+        std::shared_ptr<MetalRuntimeAllocator::MetalBufferAlloc> memory;
+        uint32_t index;
+    };
+    WeightBacking(WeightStreamingPolicy& policy, id<MTLDevice> device)
+        : mPolicy(policy), mDevice(device) {}
+
+    static id<MTLBuffer> wrap(OffloadWeights& file, size_t block, id<MTLDevice> device) {
+        const auto& range = file.staticBlocks()[block];
+        if (range.size > device.maxBufferLength) {
+            return nil;
+        }
+        auto mapping = file.mapStatic(block);
+        if (!mapping) {
+            return nil;
+        }
+        return [device newBufferWithBytesNoCopy:mapping.get() length:range.size
+            options:MTLResourceStorageModeShared deallocator:^(void*, NSUInteger) { (void)mapping.get(); }];
+    }
+
+    MemChunk onAlloc(size_t size, size_t align) override {
+        auto& file = *mPolicy.weights;
+        const auto span = ROUND_UP(uint64_t(size), OffloadWeights::BufferAlignment);
+        if (span < size || align > OffloadWeights::BufferAlignment || span > INT32_MAX || span > mDevice.maxBufferLength) {
+            mPolicy.fail(NOT_SUPPORT, "", "static weight backing size");
+            return {};
+        }
+        const auto code = file.reserveStatic(span);
+        if (code != NO_ERROR) {
+            mPolicy.fail(code, "", "reserve static weight backing");
+            return {};
+        }
+        const auto index = uint32_t(file.staticBlocks().size() - 1);
+        id<MTLBuffer> buffer = wrap(file, index, mDevice);
+        if (!buffer) {
+            mPolicy.fail(OUT_OF_MEMORY, "", "map static weight backing");
+            return {};
+        }
+        return MemChunk(new Block{std::make_shared<MetalRuntimeAllocator::MetalBufferAlloc>(buffer), index});
+    }
+    void onRelease(MemChunk chunk) override { delete static_cast<Block*>(chunk.first); }
+
+private:
+    // The policy owns the conversion allocator. Executions retain only the mapped buffers.
+    WeightStreamingPolicy& mPolicy;
+    id<MTLDevice> mDevice;
+};
+
+class WeightView final : public Backend::MemObj {
+public:
+    WeightView(std::shared_ptr<MetalRuntimeAllocator::MetalBufferAlloc> block, size_t offset)
+        : mBlock(std::move(block)), mOffset(offset) {}
+    MemChunk chunk() override { return MemChunk(mBlock.get(), mOffset); }
+private:
+    std::shared_ptr<MetalRuntimeAllocator::MetalBufferAlloc> mBlock;
+    size_t mOffset;
+};
+
+} // namespace
+
+WeightStreamingResource* MetalBackend::onCreateWeightStreamingResource() {
+    auto* policy = WeightStreamingPolicy::fromBackend(this);
+    return policy && policy->weights ? new MetalWeightStreamingResource(*policy) : nullptr;
+}
+
+void MetalBackend::setWeightTied(bool tied) {
+    mRearranging->tied = tied;
+}
+
+MetalBackend::WeightCheckpoint MetalBackend::weightCheckpoint() const {
+    const auto& file = *mRearranging->policy.weights;
+    return {mRearranging->slot, mRearranging->layoutSlot, file.staticBindings().size(), file.quantLayoutCount(),
+            mRearranging->replacedRanges.size(), mRearranging->pending.size()};
+}
+
+void MetalBackend::rollbackWeightCheckpoint(const WeightCheckpoint& checkpoint) {
+    auto& file = *mRearranging->policy.weights;
+    auto& pool = *mRearranging;
+    file.rollbackStaticBindings(checkpoint.bindings, checkpoint.layouts);
+    mRearranging->replacedRanges.resize(checkpoint.ranges);
+    while (mRearranging->pending.size() > checkpoint.chunks) {
+        const auto& weight = mRearranging->pending.back();
+        auto* block = static_cast<WeightBacking::Block*>(weight.first.first);
+        auto buffer = block->memory->getBuffer();
+        // The next owner may only write the logical tensor, not the padding.
+        memset(static_cast<uint8_t*>(buffer.contents) + weight.first.second, 0, weight.second);
+        pool.allocator->free(weight.first);
+        mRearranging->pending.pop_back();
+    }
+    mRearranging->slot = checkpoint.slot;
+    mRearranging->layoutSlot = checkpoint.layoutSlot;
+}
+
+bool MetalBackend::hasNextTiedBinding() const {
+    return mRearranging->policy.weights->staticBinding(mRearranging->owner, mRearranging->slot, 2) != nullptr;
+}
+
+bool MetalBackend::finishStaticWeightCopy(id<MTLCommandBuffer> buffer) const {
+    // commit() can intentionally drop the command buffer when iOS disables GPU access.
+    if (!buffer || buffer.status < MTLCommandBufferStatusCommitted ||
+        !waitCommandBuffer(buffer) || buffer.status != MTLCommandBufferStatusCompleted) {
+        failStaticWeights(INPUT_DATA_ERROR, "complete GPU weight initialization");
+        return false;
+    }
+    return true;
+}
+
+void MetalBackend::failStaticWeights(ErrorCode code, const char* stage) const {
+    if (auto* policy = WeightStreamingPolicy::fromBackend(this)) {
+        policy->fail(code, "", stage);
+    }
+}
+
+const OffloadWeights::QuantLayout* MetalBackend::weightLayout() const {
+    auto& pool = *mRearranging;
+    const auto* layout = pool.policy.weights->quantLayout(pool.owner, pool.layoutSlot++);
+    if (layout && !pool.layoutsUsed.insert(layout).second) {
+        return nullptr;
+    }
+    return layout;
+}
+
+bool MetalBackend::recordWeightLayout(const Op* op, uint32_t ic, uint32_t bits,
+                                      uint32_t alpha, bool asymmetric) {
+    if (!buildingStaticWeights()) {
+        return true;
+    }
+    auto& pool = *mRearranging;
+    if (!pool.policy.weights->addQuantLayout({pool.owner, pool.layoutSlot++, ic, bits, alpha, asymmetric})) {
+        failStaticWeights(INVALID_VALUE, "write static weight layout");
+        return false;
+    }
+    const auto* conv = op->main_as_Convolution2D();
+    const auto* ext = conv->external();
+    const auto* q = conv->quanParameter();
+    // Sparse and PTQ payloads are still consumed by _RebuildExternalOp.
+    if (op->externalPath() && ext && ext->size() >= 3 &&
+        !(q && (conv->sparseParameter() || q->scaleIn() != 0))) {
+        const auto alphaBytes = q && q->type() != 8 ? ext->Get(2) : 0;
+        if (ext->Get(0) < 0 || ext->Get(1) < 0 || alphaBytes < 0 || ext->Get(1) > INT64_MAX - alphaBytes) {
+            failStaticWeights(INVALID_VALUE, "static weight external range");
+            return false;
+        }
+        if (ext->Get(1) + alphaBytes) {
+            mRearranging->replacedRanges.emplace_back(ext->Get(0), ext->Get(1) + alphaBytes);
+        }
+    }
+    return true;
+}
+#endif
+
+bool MetalBackend::reusingStaticWeights() const {
+#ifdef MNN_EXPERT_STREAMING
+    return mRearranging && !mRearranging->policy.weights->building();
+#else
+    return false;
+#endif
+}
+
+bool MetalBackend::isStaticWeightCached() const {
+    return reusingStaticWeights() || (mRuntime && mRuntime->hint().useCachedMmap > 1);
+}
+
+#ifdef MNN_EXPERT_STREAMING
+MetalRoutePrefetchHub& MetalBackend::routePrefetchHub() {
+    if (!mRoutePrefetchHub) {
+        mRoutePrefetchHub.reset(new MetalRoutePrefetchHub());
+    }
+    return *mRoutePrefetchHub;
+}
+#endif
+
+bool MetalBackend::buildingStaticWeights() const {
+#ifdef MNN_EXPERT_STREAMING
+    return mRearranging && mRearranging->policy.weights->building();
+#else
+    return false;
+#endif
+}
+
 size_t MetalBackend::getTensorSizeInBytes(const Tensor* tensor) const {
     auto format = TensorUtils::getDescribe(tensor)->dimensionFormat;
     size_t size;
@@ -469,6 +666,60 @@ Backend::MemObj* MetalBackend::onAcquire(const Tensor *_tensor, StorageType stor
     if (0 == size) {
         return nullptr;
     }
+#ifdef MNN_EXPERT_STREAMING
+    if (storageType == Backend::STATIC && mRearranging) {
+        auto& pool = *mRearranging;
+        auto& file = *pool.policy.weights;
+        auto device = [(__bridge MNNMetalContext*)context() device];
+        const uint32_t slot = mRearranging->slot++;
+        const uint32_t role = mRearranging->tied ? 2u : 1u;
+        if (file.building()) {
+            if (!pool.allocator) {
+                auto backing = std::make_shared<WeightBacking>(pool.policy, device);
+                // The final mapped block cannot be truncated while executions use it.
+                pool.allocator.reset(new EagerBufferAllocator(backing, 64, 32 * 1024 * 1024));
+            }
+            const auto chunk = pool.allocator->alloc(size);
+            if (!chunk.first) {
+                failStaticWeights(OUT_OF_MEMORY, "allocate static weight");
+                return nullptr;
+            }
+            auto block = static_cast<WeightBacking::Block*>(chunk.first);
+            if (!file.addStaticBinding({mRearranging->owner, slot, role, block->index, chunk.second, size})) {
+                pool.allocator->free(chunk);
+                failStaticWeights(INVALID_VALUE, "record static weight binding");
+                return nullptr;
+            }
+            mRearranging->pending.emplace_back(chunk, size);
+            _MetalApplyTensor(reinterpret_cast<uint8_t*>(block->memory.get()), chunk.second, tensor);
+            return new WeightView(block->memory, chunk.second);
+        }
+        const auto* binding = file.staticBinding(mRearranging->owner, slot, role);
+        if (!binding && !file.hasStaticBindings(mRearranging->owner)) {
+            // This op had no Metal static weights in the published generation.
+            // Leave the backup backend to the caller, without rebuilding Metal weights.
+            return nullptr;
+        }
+        if (!binding || binding->size != size || !pool.bindingsUsed.insert(binding).second) {
+            failStaticWeights(INVALID_VALUE, "match static weight binding");
+            return nullptr;
+        }
+        if (pool.blocks.empty()) {
+            pool.blocks.resize(file.staticBlocks().size());
+        }
+        auto& block = pool.blocks[binding->block];
+        if (!block) {
+            auto buffer = WeightBacking::wrap(file, binding->block, device);
+            if (!buffer) {
+                failStaticWeights(OUT_OF_MEMORY, "map read-only static weights");
+                return nullptr;
+            }
+            block = std::make_shared<MetalRuntimeAllocator::MetalBufferAlloc>(buffer);
+        }
+        _MetalApplyTensor(reinterpret_cast<uint8_t*>(block.get()), binding->offset, tensor);
+        return new WeightView(block, binding->offset);
+    }
+#endif
     // reuse if possible
     MemChunk buffer;
     BufferAllocator* allocator = nullptr;
@@ -517,6 +768,25 @@ Backend::MemObj* MetalBackend::onAcquire(const Tensor *_tensor, StorageType stor
     return new MetalMemRelease(buffer, allocator);
 }
 
+bool MetalBackend::isCachedStaticBuffer(const Tensor* tensor) const {
+#ifdef MNN_EXPERT_STREAMING
+    // STATIC allocations during rearrangement are WeightViews, not MetalMemRelease objects.
+    if (mRearranging) {
+        return tensor != nullptr && reusingStaticWeights();
+    }
+#endif
+    if (nullptr == tensor || nullptr == mRuntime ||
+        mRuntime->hint().useCachedMmap <= 1 || nullptr == mRuntime->mStaticAllocatorMMap) {
+        return false;
+    }
+    auto des = TensorUtils::getDescribeOrigin(tensor);
+    if (nullptr == des->getBackend() || des->getBackend()->type() != MNN_FORWARD_METAL) {
+        return false;
+    }
+    auto release = static_cast<const MetalMemRelease*>(des->mem.get());
+    return release != nullptr && release->allocator() == mRuntime->mStaticAllocatorMMap.get();
+}
+
 bool MetalBackend::onClearBuffer() {
     // Same release-side hazard as the destructor: release(true) returns chunks
     // to the runtime-wide allocator, so our own GPU writes must have landed.
@@ -529,6 +799,13 @@ bool MetalBackend::onClearBuffer() {
         mRuntime->mStaticAllocator->sync();
         mRuntime->mStaticAllocator = mRuntime->mStaticAllocatorRaw;
         mRuntime->mStaticAllocatorRaw = nullptr;
+        // The weight-mmap pool is sealed from here on: STATIC buffers acquired
+        // later come from the raw allocator and are not backed by the cache
+        // files, so executions created later (e.g. cloned FusedProj LN or resize
+        // re-creations) must load their weights instead of trusting the cache.
+        if (mRuntime->hint().useCachedMmap > 1) {
+            const_cast<RuntimeHint&>(mRuntime->hint()).useCachedMmap = 1;
+        }
     }
     return true;
 }
@@ -553,6 +830,12 @@ Execution *MetalBackend::onCreate(const std::vector<Tensor *> &inputs, const std
     //MNN_PRINT("support type [%s]\n", EnumNameOpType(op->type()));
 
     auto exe = iter->second->onCreate(inputs, op, this, outputs);
+#ifdef MNN_EXPERT_STREAMING
+    if (mRearranging && exe && !exe->valid()) {
+        delete exe;
+        exe = nullptr;
+    }
+#endif
     if (NULL == exe) {
         MNN_PRINT("The Creator Don't support type [%s], %s\n", MNN::EnumNameOpType(op->type()), op->name() ? op->name()->c_str() : "");
         return NULL;
@@ -635,6 +918,9 @@ void MetalBackend::_resetDynamicMemory() const {
 }
 
 void MetalBackend::onExecuteBegin() const {
+#ifdef MNN_EXPERT_STREAMING
+    mDroppedCommand = false;
+#endif
     _resetDynamicMemory();
     mEncoderCount = 0;
     // Boost caller thread to user-interactive for encode/commit so it is not
@@ -653,12 +939,55 @@ void MetalBackend::onExecuteBegin() const {
         }
     }
 }
+#ifdef MNN_EXPERT_STREAMING
+MetalExpertExecutor& MetalBackend::expertExecutor() {
+    if (!mExpertExecutor) {
+        mExpertExecutor.reset(new MetalExpertExecutor(this));
+    }
+    return *mExpertExecutor;
+}
+
+void MetalBackend::flushPendingExpert(bool endOfRun) const {
+    if (mExpertExecutor) {
+        mExpertExecutor->flush(endOfRun);
+    }
+}
+
+void MetalExpertExecutor::flush(bool endOfRun) {
+    if (!mPending.lease) {
+        return;
+    }
+    auto& pending = mPending;
+    // At decode end enqueue the tail before joining Down, even if a periodic
+    // commit already split them. Abort and resize only drain the pending work.
+    const bool submitTail = endOfRun && pending.singleToken && !mBackend->runtime()->runFailed();
+    if (pending.isDownDefer() && (submitTail || pending.cmd.status < MTLCommandBufferStatusCommitted)) {
+        mBackend->flushEncoder();
+        mBackend->commit();
+    }
+    mBackend->waitCommandBuffer(pending.cmd);
+    if (pending.gateCmd) {
+        mBackend->waitCommandBuffer(pending.gateCmd);
+    }
+    pending.cache->scheduler.releaseLease(pending.lease);
+    pending = Pending();
+}
+#endif
+
 void MetalBackend::onExecuteEnd() const {
+    @autoreleasepool {
+#ifdef MNN_EXPERT_STREAMING
+    flushPendingExpert(true);
+    if (mRoutePrefetchHub) {
+        mRoutePrefetchHub->clearPending();
+    }
+#endif
     flushEncoder();
     commit_net();
     if (mQosBoosted) {
         pthread_set_qos_class_self_np((qos_class_t)mQosPrevClass, mQosPrevRelPri);
         mQosBoosted = false;
+    }
     }
 }
     
@@ -774,7 +1103,7 @@ void MetalBackend::markUploadStagingUse(id<MTLBuffer> staging, id<MTLCommandBuff
 }
 
 id<MTLBuffer> MetalBackend::getConstBuffer(size_t size) const {
-    if (size < METAL_CONST_BUFFER_LIMIT) {
+    if (size <= METAL_CONST_BUFFER_LIMIT) {
         if (!mHoldBuffers.empty()) {
             auto res = mHoldBuffers.front();
             mHoldBuffers.pop();
@@ -789,7 +1118,10 @@ id<MTLBuffer> MetalBackend::getConstBuffer(size_t size) const {
 // No in-flight tracking: a returned buffer may be reused immediately, so only
 // return when our GPU work is drained (op dtor, or onResizeBegin's fence).
 void MetalBackend::returnConstBuffer(id<MTLBuffer> buffer) const {
-    mHoldBuffers.push(buffer);
+    // getConstBuffer only recycles the fixed-size small buffers.
+    if (buffer.length == METAL_CONST_BUFFER_LIMIT) {
+        mHoldBuffers.push(buffer);
+    }
 }
 static inline void _getNCPlane(const Tensor* tensor, int& s, int& c, int& b) {
     auto format = TensorUtils::getDescribe(tensor)->dimensionFormat;
@@ -1041,7 +1373,11 @@ id<MTLComputePipelineState> MetalBackend::sparseCacheUtilityPipeline(const char*
 }
 #endif
 
-void MetalBackend::onResizeBegin() {    
+void MetalBackend::onResizeBegin() {
+    @autoreleasepool {
+#ifdef MNN_EXPERT_STREAMING
+    flushPendingExpert();
+#endif
     // Abort last inference task if needed
     flushEncoder();
     _commandBuffer = nil;
@@ -1066,9 +1402,11 @@ void MetalBackend::onResizeBegin() {
     mCurrentAllocator->reset();
     // Clear Gate/Up fusion mappings from previous resize
     clearConv1x1Map();
+    }
 }
 
 ErrorCode MetalBackend::onResizeEnd() {
+    @autoreleasepool {
     auto ctx = (__bridge MNNMetalContext *)context();
     auto err = mCurrentAllocator->compute();
     if (err != NO_ERROR) {
@@ -1085,7 +1423,9 @@ ErrorCode MetalBackend::onResizeEnd() {
     for (auto* host : mFusedProjs) {
         host->setupFusion();
     }
+    clearConv1x1Map();
     return NO_ERROR;
+    }
 }
 
 ErrorCode MetalBackend::applyLinearAttnGateFolds() {
@@ -1315,6 +1655,55 @@ id<MTLComputeCommandEncoder> MetalBackend::encoder_for_net() const {
     return mComputeEncoder;
 }
 
+#ifdef MNN_EXPERT_STREAMING
+id<MTLComputeCommandEncoder> MetalBackend::encoder_concurrent_net() const {
+    flushEncoder();
+#if MNN_METAL_OP_PROFILE
+    if (mProfileCounterMode) {
+        if (@available(iOS 14.0, macOS 11.0, *)) {
+            auto cmdBuffer = getCommandBufferForNet();
+            if (nil != mProfileSampleBuffer && mProfileSampleCursor + 2 > kProfileSampleBufferCapacity) {
+                mProfileSealedBuffers.push_back({mProfileSampleBuffer, mProfileSampleCursor, std::move(mProfilePendingSamples)});
+                mProfilePendingSamples.clear();
+                mProfileSampleBuffer = nil;
+            }
+            if (nil == mProfileSampleBuffer) {
+                mProfileSampleBuffer = profileAcquireSampleBuffer();
+                mProfileSampleCursor = 0;
+            }
+            if (nil != mProfileSampleBuffer && mProfileSampleCursor + 2 <= kProfileSampleBufferCapacity) {
+                MTLComputePassDescriptor* passDesc = [MTLComputePassDescriptor computePassDescriptor];
+                passDesc.dispatchType = MTLDispatchTypeConcurrent;
+                MTLComputePassSampleBufferAttachmentDescriptor* att = passDesc.sampleBufferAttachments[0];
+                att.sampleBuffer = mProfileSampleBuffer;
+                att.startOfEncoderSampleIndex = mProfileSampleCursor;
+                att.endOfEncoderSampleIndex = mProfileSampleCursor + 1;
+                id<MTLComputeCommandEncoder> result = [cmdBuffer computeCommandEncoderWithDescriptor:passDesc];
+                if (nil != result) {
+                    mProfileCurSampleIndex = mProfileSampleCursor;
+                    mProfileSampleCursor += 2;
+                    mComputeEncoder = result;
+                    return mComputeEncoder;
+                }
+            }
+            mProfileCurSampleIndex = -1;
+            mComputeEncoder = [cmdBuffer computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            return mComputeEncoder;
+        }
+    }
+#endif
+    if (@available(iOS 12.0, macOS 10.14, *)) {
+        mComputeEncoder = [getCommandBufferForNet() computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+    } else {
+        mComputeEncoder = [getCommandBufferForNet() computeCommandEncoder];
+    }
+#if MNN_METAL_DEBUG || MNN_METAL_BENCHMARK
+    mComputeEncoder.label = nil;
+#endif
+    return mComputeEncoder;
+}
+#endif
+
 void MetalBackend::onCopyBuffer(const Tensor *src, const Tensor *dst, id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> shape) const {
     MNN_ASSERT(src->buffer().dimensions == dst->buffer().dimensions);
     
@@ -1331,6 +1720,25 @@ void MetalBackend::onCopyBuffer(const Tensor *src, const Tensor *dst, id<MTLComp
 
     if (!src->buffer().host && dst->buffer().host) {
         auto device = (id<MTLBuffer>)((MetalRuntimeAllocator::MetalBufferAlloc *)src->deviceId())->getBuffer();
+#if defined(MNN_EXPERT_STREAMING) && defined(__aarch64__)
+        // Down already joined its producer. Widen small shared outputs directly
+        // instead of submitting and waiting for a standalone conversion kernel.
+        if (mExpertExecutor && dataTypeDiff && !formatDiff && !encoder && !_commandBuffer && !mDroppedCommand &&
+            TensorUtils::getDescribeOrigin(src)->getBackend() == this && device.storageMode == MTLStorageModeShared &&
+            src->getType() == halide_type_of<float>() && dst->getType() == halide_type_of<float>() &&
+            dst->usize() <= 64 * 1024 && src->usize() == dst->usize() &&
+            mLastOwnCommandBuffer.status == MTLCommandBufferStatusCompleted && !mRuntime->runFailed()) {
+            wait(1); // Clear the completed fence just as for a direct byte copy.
+            const auto offset = TensorUtils::getDescribeOrigin(src)->offset;
+            auto input = reinterpret_cast<const __fp16*>(static_cast<const uint8_t*>(device.contents) + offset);
+            auto output = dst->host<float>();
+            const size_t count = dst->usize() / sizeof(float);
+            for (size_t i = 0; i < count; ++i) {
+                output[i] = input[i];
+            }
+            return;
+        }
+#endif
         auto devicePtr = (uint8_t*)device.contents + TensorUtils::getDescribeOrigin(src)->offset;
         if (needConvert) {
             auto tDst = const_cast<Tensor*>(dst);
@@ -1460,7 +1868,12 @@ id<MTLCommandBuffer> MetalBackend::getCommandBufferForNet() const {
 }
 
 void MetalBackend::setTensor(const MNN::Tensor* tensor, id<MTLComputeCommandEncoder> encoder, int index) {
-    [encoder setBuffer:((MetalRuntimeAllocator::MetalBufferAlloc *)tensor->deviceId())->getBuffer() offset:TensorUtils::getDescribeOrigin(tensor)->offset atIndex:index];
+    setTensor(tensor, encoder, index, 0);
+}
+void MetalBackend::setTensor(const MNN::Tensor* tensor, id<MTLComputeCommandEncoder> encoder, int index,
+                             size_t byteOffset) {
+    const auto buffer = getBuffer(tensor);
+    [encoder setBuffer:buffer.first offset:buffer.second + byteOffset atIndex:index];
     // Encode-replay annotation: while a recording proxy is active, tag the
     // binding just recorded with its source tensor for replay-time validation.
     if (nil != gMetalReplayProxy) {
@@ -1486,6 +1899,11 @@ void MetalBackend::commit() const {
 #if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
     if (!mGPUEnabledSwitch) {
         mRuntime->pExecutionStatus = NO_EXECUTION;
+#ifdef MNN_EXPERT_STREAMING
+        if (_commandBuffer) {
+            mDroppedCommand = true;
+        }
+#endif
         _commandBuffer = nil;
         return;
     }
@@ -1580,7 +1998,10 @@ void MetalBackend::commit() const {
                 mRuntime->mCommandBufferFailed = true;
             }
         }
-        mRuntime->_waiting = _commandBuffer;
+        {
+            std::lock_guard<std::mutex> lock(mRuntime->mWaitingMutex);
+            mRuntime->_waiting = _commandBuffer;
+        }
         mLastOwnCommandBuffer = _commandBuffer;
         _commandBuffer = nil;
     }
@@ -1603,15 +2024,84 @@ void MetalBackend::commit_net() const {
     commit();
 }
 
+#ifdef MNN_EXPERT_STREAMING
+bool MetalBackend::commitEncoded(__strong id<MTLCommandBuffer>& command, bool decodeHandoff) const {
+#ifdef MNN_SESSION_CPU_TRACE
+    const auto begin = std::chrono::steady_clock::now();
+#endif
+    flushEncoder();
+    // A previous op may already have submitted the producer on this queue.
+    command = _commandBuffer ?: mLastOwnCommandBuffer;
+    commit();
+#if !MNN_METAL_OP_PROFILE
+    // A single-wave Gate submission already bounds decode work. Start the
+    // default periodic counter afresh, preserving explicit runtime overrides.
+    if (decodeHandoff && mRuntime->hint().encorderNumForCommit < 0) {
+        mEncoderCount = 0;
+    }
+#endif
+#ifdef MNN_SESSION_CPU_TRACE
+    metalCpuTrace().commitNs += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - begin).count();
+    metalCpuTrace().commitCalls += 1;
+#endif
+    return !mDroppedCommand && (!command || command.status >= MTLCommandBufferStatusCommitted);
+}
+
+bool MetalBackend::waitCommandBuffer(id<MTLCommandBuffer> buffer) const {
+    const auto status = buffer.status;
+    if (!buffer || status < MTLCommandBufferStatusCommitted) {
+        return false;
+    }
+#ifdef MNN_SESSION_CPU_TRACE
+    const auto begin = std::chrono::steady_clock::now();
+#endif
+    if (status < MTLCommandBufferStatusCompleted) {
+        [buffer waitUntilCompleted];
+    }
+#ifdef MNN_SESSION_CPU_TRACE
+    const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - begin).count();
+    metalCpuTrace().waitNs += ns;
+    metalCpuTrace().waitCalls += 1;
+    metalCpuTrace().waitSiteNs[4] += ns;
+    metalCpuTrace().waitSiteCalls[4] += 1;
+#endif
+    // Completed is successful. Check errors for all other states, including
+    // commands that finished while the caller was waiting.
+    if (status != MTLCommandBufferStatusCompleted && buffer.error) {
+        MNN_ERROR("[METAL] command buffer error: %s\n", buffer.error.localizedDescription.UTF8String);
+        mRuntime->mCommandBufferFailed = true;
+        return false;
+    }
+    return true;
+}
+#endif
+
 void MetalBackend::wait(int traceSite) const {
-    if (nil != mRuntime->_waiting) {
-        auto buffer = mRuntime->_waiting;
+    // Clones share the runtime, but can submit to different queues. Retain the
+    // fence under the lock and never block a submitter while waiting for the GPU.
+    id<MTLCommandBuffer> buffer = nil;
+    {
+        std::lock_guard<std::mutex> lock(mRuntime->mWaitingMutex);
+        buffer = mRuntime->_waiting;
+#ifdef MNN_EXPERT_STREAMING
+        if (traceSite != 0 && mExpertExecutor && mLastOwnCommandBuffer) {
+            buffer = mLastOwnCommandBuffer;
+        }
+#endif
+    }
+    auto clearWaiting = [&]() {
+        std::lock_guard<std::mutex> lock(mRuntime->mWaitingMutex);
+        if (mRuntime->_waiting == buffer) {
+            mRuntime->_waiting = nil;
+        }
+    };
+    if (buffer) {
         if (buffer.status >= MTLCommandBufferStatusCompleted) {
             if (buffer.error) {
                 MNN_ERROR("[METAL] command buffer error: %s\n", buffer.error.localizedDescription.UTF8String);
                 mRuntime->mCommandBufferFailed = true;
             }
-            mRuntime->_waiting = nil;
+            clearWaiting();
             return;
         }
         if (MetalEnv::get().spinWait) {
@@ -1646,7 +2136,7 @@ void MetalBackend::wait(int traceSite) const {
                 MNN_ERROR("[METAL] command buffer error: %s\n", buffer.error.localizedDescription.UTF8String);
                 mRuntime->mCommandBufferFailed = true;
             }
-            mRuntime->_waiting = nil;
+            clearWaiting();
             return;
         }
 #ifdef MNN_SESSION_CPU_TRACE
@@ -1684,7 +2174,7 @@ void MetalBackend::wait(int traceSite) const {
             mRuntime->mCommandBufferFailed = true;
         }
     }
-    mRuntime->_waiting = nil;
+    clearWaiting();
 }
 
 id<MTLComputePipelineState> MetalBackend::makeComputePipelineWithSourceOption(const char* csource, const char* cname,
@@ -1907,6 +2397,13 @@ MetalRuntime::MetalRuntime(void* context) {
         // An OS-side term: true on any chip the Metal 4 stack serves, whether or not it
         // has tensor hardware.
         mMetal4TensorApi = [[ctx device] supportsFamily:(MTLGPUFamily)MTLGPUFamilyMetal4_MNN];
+#ifdef MNN_METAL_FP8_SDK_AVAILABLE
+        // MTLGPUFamilyApple11 = M6/A20 Pro and later. FP8 compute is spelled entirely
+        // with Metal 4 shader features, so it stays under the MNN_METAL_TENSOR build.
+        if (@available(macOS 27.0, iOS 27.0, *)) {
+            mSupportNativeFp8 = [[ctx device] supportsFamily:(MTLGPUFamily)MTLGPUFamilyApple11_MNN];
+        }
+#endif
     }
 
     // ---- Layer 2: hardware identity ----
@@ -2008,6 +2505,24 @@ std::pair<const void*, size_t> MetalRuntime::makeCache(TunedInfo* info) {//make 
     ::memcpy(mBuffer.data(), builder.GetBufferPointer(), builder.GetSize());
     return std::make_pair(mBuffer.data(), mBuffer.size());
 }
+
+#ifdef MNN_EXPERT_STREAMING
+ErrorCode MetalRuntime::onGetExpertWeightLayout(const BackendConfig& config, ExpertWeightLayout& layout) const {
+    if (!mSimdGroupReduce) {
+        return NOT_SUPPORT;
+    }
+    // Preserve the on-disk Metal layout IDs, including the creator's tied-weight policy.
+    const uint32_t policy = MetalEnv::get().tiedBit ? 3u : 1u;
+    layout.mapStaticWeights = true;
+    layout.useLegacyPath = true;
+    layout.id = 32u | (config.precision == BackendConfig::Precision_High ? 2u : 0) |
+                (config.memory == BackendConfig::Memory_Low ? 4u : 0) | (policy << 8);
+#ifdef MNN_LOW_MEMORY
+    layout.id |= 8u;
+#endif
+    return NO_ERROR;
+}
+#endif
 
 int MetalRuntime::onGetRuntimeStatus(RuntimeStatus statusEnum) const {
     if (STATUS_SUPPORT_SIMD_GROUP_REDUCE == statusEnum) {
@@ -2143,35 +2658,32 @@ public:
 };
 
 Backend* MetalRuntime::onCreate(const BackendConfig* config, Backend* origin) const {
+    const auto& settings = config ? *config : mDefaultConfig;
+    const bool useFp16AsFp32 = settings.precision != BackendConfig::Precision_High;
+    const auto memory = settings.memory;
     if (hint().weightMemoryPath.size() > 0 && mStaticAllocatorMMap.get() == nullptr) {
         // Only support set weightmap dir once
         mStaticAllocatorRaw = mStaticAllocator;
-        // forward_type, precision_type, memory_type, power_type
-        std::string prefix = "1_0_0_0_";
+        bool rawFp8 = false;
+#ifdef MNN_METAL_FP8_SDK_AVAILABLE
+        rawFp8 = supportFp8Compute();
+#endif
+        const auto prefix = metalWeightCachePrefix(useFp16AsFp32, memory, rawFp8);
         std::string posfix = "metal.weight";
-        auto syncPath = prefix + "sync." + posfix;
         bool autoRemove = true;
+        bool syncValid = false;
         if (hint().useCachedMmap) {
             autoRemove = false;
-            std::string fileName = MNNFilePathConcat(hint().weightMemoryPath, syncPath);
-            const_cast<RuntimeHint&>(hint()).useCachedMmap += MNNFileExist(fileName.c_str());
+            syncValid = BufferAllocator::Allocator::validateMmapSync(hint().weightMemoryPath.c_str(), prefix.c_str(), posfix.c_str());
+            const_cast<RuntimeHint&>(hint()).useCachedMmap += syncValid;
         }
         auto ctx = (__bridge MNNMetalContext *)mContext;
-        auto mmap = BufferAllocator::Allocator::createMmap(hint().weightMemoryPath.c_str(), prefix.c_str(), posfix.c_str(), autoRemove);
+        auto mmap = BufferAllocator::Allocator::createMmap(hint().weightMemoryPath.c_str(), prefix.c_str(), posfix.c_str(), autoRemove, syncValid);
         std::shared_ptr<BufferAllocator::Allocator> mmapMem(new MetalWrapAllocator(mmap, [ctx device]));
         mStaticAllocator.reset(new EagerBufferAllocator(mmapMem, 64, 1024 * 1024 * 1024));
         mStaticAllocatorMMap = mStaticAllocator;
     }
-    BackendConfig::PrecisionMode precision = mDefaultConfig.precision;
-    BackendConfig::MemoryMode memory = mDefaultConfig.memory;
-    if (nullptr != config) {
-        precision = config->precision;
-        memory = config->memory;
-    }
-    bool useFp16AsFp32 = precision != BackendConfig::Precision_High;
-    auto backend = new MetalBackend(this, useFp16AsFp32, memory);
-    backend->setMetaPtr(pMeta);
-    return backend;
+    return new MetalBackend(this, useFp16AsFp32, memory);
 }
 
 void MetalRuntime::onGabageCollect(int level) {

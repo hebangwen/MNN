@@ -21,6 +21,7 @@
 
 #import "backend/metal/MetalBackend.hpp"
 #import "backend/metal/MetalExecution.hpp"
+#import "backend/metal/MetalEnv.hpp"
 #import "backend/metal/MetalGatedNormShader.hpp"
 #import "MNN_generated.h"
 #import "core/TensorUtils.hpp"
@@ -84,25 +85,60 @@ public:
 
         std::vector<std::string> keys = {"linear_attn_gated_norm", ftype,
                                          "sgs" + std::to_string(sgsPerTG)};
-        auto pipeline = rt->findPipeline(keys);
-        if (nil == pipeline) {
-            MTLCompileOptions *option = [[MTLCompileOptions alloc] init];
-            option.preprocessorMacros = @{
-                @"ftype" : @(ftype.c_str()),
-                @"ftype4" : @(ftype4.c_str()),
-                @"SGS_PER_TG" : @(std::to_string(sgsPerTG).c_str()),
-            };
-            pipeline = mtbn->makeComputePipelineWithSourceOption(gLinearAttnGatedNorm(),
-                                                                 "linear_attn_gated_norm", option);
-            if (nil == pipeline) {
-                return NOT_SUPPORT;
-            }
-            rt->insertPipeline(keys, pipeline);
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR) && defined(MNN_LOW_MEMORY)
+        if (auto old = mFp8Output.lock()) {
+            old->packed = false;
         }
-        if (pipeline.maxTotalThreadsPerThreadgroup < (NSUInteger)(sgsPerTG * 32)) {
+        mFp8Output.reset();
+        auto desc = TensorUtils::getDescribe(outputs[0]);
+        // The projection consumes the concatenated heads as a single packed row.
+        const int64_t rowChannels = int64_t(mOutside / mZBatch) * mInside;
+        const bool offer = fp16 && rt->prefersFp8Compute() && rowChannels % 128 == 0 &&
+                           mZBatch % 64 == 0 && desc->useCount == 1 &&
+                           desc->usage == Tensor::InsideDescribe::NORMAL && !desc->storageRoot &&
+                           desc->dimensionFormat == MNN_DATA_FORMAT_NC4HW4;
+        if (offer) {
+            keys.emplace_back("GATED_NORM_FP8");
+        }
+#else
+        constexpr bool offer = false;
+#endif
+        auto loadPipeline = [&](bool pack) -> id<MTLComputePipelineState> {
+            auto pipeline = rt->findPipeline(keys);
+            if (!pipeline && !(pack && rt->pipelineCompileFailed(keys))) {
+                MTLCompileOptions *option = [[MTLCompileOptions alloc] init];
+                NSMutableDictionary *macros = [@{
+                    @"ftype" : @(ftype.c_str()),
+                    @"ftype4" : @(ftype4.c_str()),
+                    @"SGS_PER_TG" : @(std::to_string(sgsPerTG).c_str()),
+                } mutableCopy];
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR) && defined(MNN_LOW_MEMORY)
+                if (pack) {
+                    macros[@"GATED_NORM_FP8"] = @"1";
+                    setFp8LanguageVersion(option);
+                }
+#endif
+                option.preprocessorMacros = macros;
+                pipeline = mtbn->makeComputePipelineWithSourceOption(gLinearAttnGatedNorm(),
+                                                                     "linear_attn_gated_norm", option, pack);
+                rt->insertPipeline(keys, pipeline);
+            }
+            return pipeline.maxTotalThreadsPerThreadgroup >= (NSUInteger)(sgsPerTG * 32) ? pipeline : nil;
+        };
+        mPipeline = loadPipeline(offer);
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR) && defined(MNN_LOW_MEMORY)
+        // The projection can always pack the ordinary FP16 output itself.
+        mCanPack = offer && mPipeline != nil;
+        if (mCanPack) {
+            mFp8Output = mtbn->offerFp8AttentionOutput(outputs[0]);
+        } else if (offer) {
+            keys.pop_back();
+            mPipeline = loadPipeline(false);
+        }
+#endif
+        if (!mPipeline) {
             return NOT_SUPPORT;
         }
-        mPipeline = pipeline;
 
         mParam     = mtbn->getConstBuffer(5 * sizeof(int));
         auto param = (int *)mParam.contents;
@@ -126,10 +162,32 @@ public:
         [encoder setBuffer:mParam offset:0 atIndex:3];
         MetalBackend::setTensor(mResource->mGamma.get(), encoder, 4);
         MetalBackend::setTensor(mResource->mBeta.get(), encoder, 5);
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR) && defined(MNN_LOW_MEMORY)
+        if (mCanPack) {
+            bool pack = false;
+            if (auto output = mFp8Output.lock()) {
+                auto metal = static_cast<MetalBackend *>(backend());
+                pack = output->claimed && !metal->tensorsOverlap(outputs[0], inputs[0]) &&
+                       !metal->tensorsOverlap(outputs[0], inputs[1]);
+                output->packed = pack;
+                if (pack && MetalEnv::get().pipelineInfo) {
+                    MNN_PRINT("[GatedRMSNorm] FP8 projection input seq=%d\n", mZBatch);
+                }
+            }
+            [encoder setBytes:&pack length:sizeof(pack) atIndex:6];
+        }
+#endif
         [encoder dispatchThreadgroups:mThreads.first threadsPerThreadgroup:mThreads.second];
     }
 
 private:
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR) && defined(MNN_LOW_MEMORY)
+    bool canRecordEncode() const override {
+        return !mCanPack;
+    }
+    std::weak_ptr<MetalBackend::Fp8AttentionOutput> mFp8Output;
+    bool mCanPack = false;
+#endif
     std::shared_ptr<Resource> mResource;
     id<MTLComputePipelineState> mPipeline = nil;
     id<MTLBuffer> mParam = nil;
@@ -151,19 +209,15 @@ public:
             return nullptr;
         }
         auto param = op->main_as_LayerNorm();
-        const bool inlineGammaBeta = (param->gamma() != nullptr && param->beta() != nullptr);
-        int gammaSize = 0;
-        if (inlineGammaBeta) {
-            gammaSize = (int)param->gamma()->size();
-        } else if (param->external() != nullptr && param->external()->size() >= 2) {
-            gammaSize = (int)(param->external()->data()[1] / sizeof(float));
+        const bool useCachedMmap = mtbn->isStaticWeightCached();
+        const int gammaSize = OpCommonUtils::layerNormWeightCount(param, useCachedMmap);
+        if (gammaSize <= 0) {
+            return nullptr;
         }
-        // External gamma/beta are inlined by createExecutionWithExternal before
-        // this creator runs; under cached mmap the STATIC buffers are restored
-        // from the cache instead, so only allocation happens here (same pattern
-        // as MetalLayerNorm::makeResource).
-        const bool useCachedMmap = mtbn->getRuntime()->hint().useCachedMmap > 1;
-        if (gammaSize <= 0 || (!inlineGammaBeta && !useCachedMmap)) {
+        const bool inlineGammaBeta = (param->gamma() != nullptr && param->beta() != nullptr &&
+                                      (int)param->gamma()->size() == gammaSize &&
+                                      (int)param->beta()->size() == gammaSize);
+        if (!inlineGammaBeta && !useCachedMmap) {
             return nullptr;
         }
 
@@ -177,11 +231,20 @@ public:
             MNN_ERROR("MetalGatedRMSNorm: failed to allocate gamma/beta\n");
             return nullptr;
         }
-        if (inlineGammaBeta && !useCachedMmap) {
+        const bool useCache = mtbn->isCachedStaticBuffer(res->mGamma.get()) &&
+                              mtbn->isCachedStaticBuffer(res->mBeta.get());
+        if (!useCache) {
+            if (!inlineGammaBeta) {
+                return nullptr;
+            }
             auto gammaPtr = MetalBackend::getBuffer(res->mGamma.get());
+            auto betaPtr = MetalBackend::getBuffer(res->mBeta.get());
+            if (!gammaPtr.first || !gammaPtr.first.contents || !betaPtr.first || !betaPtr.first.contents) {
+                MNN_ERROR("MetalGatedRMSNorm: invalid gamma/beta buffer\n");
+                return nullptr;
+            }
             ::memcpy((uint8_t *)gammaPtr.first.contents + gammaPtr.second, param->gamma()->data(),
                      gammaSize * sizeof(float));
-            auto betaPtr = MetalBackend::getBuffer(res->mBeta.get());
             ::memcpy((uint8_t *)betaPtr.first.contents + betaPtr.second, param->beta()->data(),
                      gammaSize * sizeof(float));
         }

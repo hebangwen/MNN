@@ -28,6 +28,9 @@
 #define FLOAT float
 using Vec = MNN::Math::Vec<float, 4>;
 #include "../GridSampler.hpp"
+#if !(defined(MNN_USE_NEON) && defined(__aarch64__))
+#include "half.hpp"
+#endif
 #ifdef MNN_LOW_MEMORY
 #ifdef __aarch64__
 #include "backend/cpu/arm/arm64/low_memory/MNNDynamicQuantFunctions.hpp"
@@ -37,6 +40,7 @@ using Vec = MNN::Math::Vec<float, 4>;
 #ifdef MNN_USE_RVV
 #include "backend/cpu/riscv/rvv/MNNRvvC4Functions.hpp"
 #include "../riscv/rvv/MNNRvvMatMulFunctions.hpp"
+extern void MNNTranspose16Bit_RVV(int16_t* dst, const int16_t* src, int32_t* dim);
 extern void MNNAbsMaxFP32_RVV(const float* source, float* absmax, size_t src_depth_quad, size_t realSize, int pack);
 extern void MNNAccumulateSequenceNumber_RVV(float* dst, const float* src, int size);
 extern void MNNAsyQuantFunc_RVV(int8_t* dst, const float* src, float* qscale, float* qbias, const size_t* info);
@@ -2973,6 +2977,13 @@ void MNNTranspose32Bit(int32_t* dstO, const int32_t* srcO, int32_t* dim) {
     }
 }
 void MNNTranspose16Bit(int16_t* dstO, const int16_t* srcO, int32_t* dim) {
+#if defined(__riscv) && defined(MNN_USE_RVV)
+    auto core = MNN::MNNGetCoreFunctions();
+    if (core && core->supportRVV && dim[0] >= 8) {
+        MNNTranspose16Bit_RVV(dstO, srcO, dim);
+        return;
+    }
+#endif
     int w = dim[0];
     int h = dim[1];
     int srcStride = dim[2];
@@ -3064,10 +3075,11 @@ void MNNExpC8(float* dest, const float* source, float* offset, const float* para
         auto x = source[i] * offset[0] + offset[2];
         x = ALIMAX(x, -xLimit);
         x = ALIMIN(x, xLimit);
-        int div = (x * parameters[1]);
-        int div2 = (div + 127) << 23;
+        int div = static_cast<int>(rintf(x * parameters[1]));
+        uint32_t div2 = static_cast<uint32_t>(div + 127) << 23;
         auto xReamin = x - div * param;
-        float expBasic = *(float*)(&div2);
+        float expBasic;
+        memcpy(&expBasic, &div2, sizeof(float));
         auto t = xReamin * 0.25f;
         auto expRemain =
             ((((parameters[7] * t + parameters[6]) * t + parameters[5]) * t + parameters[4]) * t + 1.0f) * t + 1.0f;
@@ -3245,10 +3257,11 @@ void MNNExp(float* dst, const float* src, float* offset, size_t dataSize) {
             auto x = source[i] * offset[0] + offset[2];
             x = ALIMAX(x, -xLimit);
             x = ALIMIN(x, xLimit);
-            int div = (x * parameters[1]);
-            int div2 = (div + 127) << 23;
+            int div = static_cast<int>(rintf(x * parameters[1]));
+            uint32_t div2 = static_cast<uint32_t>(div + 127) << 23;
             auto xReamin = x - div * param;
-            float expBasic = *(float*)(&div2);
+            float expBasic;
+            memcpy(&expBasic, &div2, sizeof(float));
             auto t = xReamin * 0.25f;
             auto expRemain =
                 ((((parameters[7] * t + parameters[6]) * t + parameters[5]) * t + parameters[4]) * t + 1.0f) * t + 1.0f;
@@ -5222,6 +5235,19 @@ static void MNNRoPECompute(void* dst, const void* src, const void* cosEven, cons
 }
 #endif
 
+#if !(defined(MNN_USE_NEON) && defined(__aarch64__))
+void MNNFp16ToFp32(const int16_t* srcint, float* dst, size_t size) {
+    auto src = reinterpret_cast<const half_float::half*>(srcint);
+    for (size_t i = 0; i < size; ++i) {
+        dst[i] = float(src[i]);
+    }
+}
+#endif
+
+#if defined(MNN_USE_NEON) && defined(__aarch64__)
+extern decltype(MNN::CoreFunctions::MNNAes128CtrXor) MNNGetAes128CtrArm64();
+#endif
+
 namespace MNN {
 
 static CoreFunctions* gCoreFunction = nullptr;
@@ -5401,6 +5427,7 @@ void MNNCoreFunctionInit() {
     gCoreFunction->penalty = 1.5f;
     gCoreFunction->MNNScaleAndAddBias = MNNScaleAndAddBias;
     gCoreFunction->MNNGridSampleComputeCord = MNNGridSampleComputeCord;
+    gCoreFunction->MNNGridSampleComputeCordReflect = MNNGridSampleComputeCordReflect;
     gCoreFunction->MNNGridSampleInterp = MNNGridSampleInterp;
 #ifndef MNN_REDUCE_SIZE
     gCoreFunction->MNNGridSampleInterpGrad = MNNGridSampleInterpGrad;
@@ -5454,7 +5481,7 @@ void MNNCoreFunctionInit() {
     gCoreFunction->MNNPoolingMax = (decltype(gCoreFunction->MNNPoolingMax))(poolingMax<float, Vec4, 4, -16777216>);
 
     gCoreFunction->MNNPoolingMaxWithRedice =
-        (decltype(gCoreFunction->MNNPoolingMaxWithRedice))(poolingMaxWithRedice<float, -16777216>);
+        (decltype(gCoreFunction->MNNPoolingMaxWithRedice))(poolingMaxWithRedice<float, 4, -16777216>);
     // ImageProcess Functions
     gCoreFunction->MNNRGBAToBGRA = MNNRGBAToBGRA;
     gCoreFunction->MNNNV21ToRGBA = MNNNV21ToRGBA;
@@ -5509,6 +5536,11 @@ void MNNCoreFunctionInit() {
     gCoreFunction->MNNReorderWeightInt4 = MNNReorderWeightInt4;
     gCoreFunction->MNNSumWeightInt8 = MNNSumWeightInt8;
 #ifdef __aarch64__
+#ifdef MNN_USE_NEON
+    if (gCPUInfo.aes) {
+        gCoreFunction->MNNAes128CtrXor = MNNGetAes128CtrArm64();
+    }
+#endif
     if (gCoreFunction->supportSDot) {
         gCoreFunction->MNNReorderWeightInt4 = MNNReorderWeightInt4Arm82;
         gCoreFunction->MNNSumWeightInt8 = MNNSumWeightInt8Arm82;

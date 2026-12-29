@@ -7,6 +7,8 @@
 //
 #ifndef MNN_FileLoader_hpp
 #define MNN_FileLoader_hpp
+#include <cstdint>
+#include <cstring>
 #include <vector>
 #include <mutex>
 #include <string>
@@ -41,24 +43,31 @@ public:
     // Filters receive absolute file offsets and may run concurrently.
     using ReadFilter = std::function<bool(uint8_t*, size_t, int64_t)>;
     static std::shared_ptr<const std::string> registerFile(const std::string& file, ReadFilter filter);
+#ifdef MNN_EXPERT_STREAMING
+    // A bounded source backed by a reader, not by an independently openable file.
+    static std::shared_ptr<const std::string> registerReader(int64_t length, ReadFilter reader);
+#endif
 
-    bool valid() const {
-        return mFile != nullptr;
-    }
-    inline size_t size() const {
-        return mTotalSize;
-    }
-    inline std::string path() const {
-        return mFilePath;
-    }
+    bool valid() const { return mFile != nullptr || mVirtual; }
+    inline size_t size() const { return mTotalSize; }
+    inline std::string path() const { return mFilePath; }
 
     bool merge(AutoStorage<uint8_t>& buffer);
 
     int offset(int64_t offset);
 
     bool read(char* buffer, int64_t size);
+
+#ifdef MNN_EXPERT_STREAMING
+    // Bytes readable from offset 0: the region length, else the file length; -1 when closed.
+    int64_t limit();
+    int64_t position() const { return mPosition; }
+#endif
+
 private:
     struct ReadSource;
+    static std::shared_ptr<const std::string> registerSource(std::shared_ptr<ReadSource> source);
+    size_t readBytes(void* buffer, size_t size, bool& error);
     std::shared_ptr<ReadSource> mSource;
     void _init();
     std::vector<std::pair<size_t, void*>> mBlocks;
@@ -67,6 +76,11 @@ private:
     size_t mTotalSize           = 0;
     std::string mFilePath;
     bool mInited = false;
+#ifdef MNN_EXPERT_STREAMING
+    bool mVirtual = false;
+#else
+    static constexpr bool mVirtual = false;
+#endif
     int64_t mRegionOffset = 0;
     int64_t mRegionLength = -1;
     int64_t mPosition = 0;
@@ -74,14 +88,21 @@ private:
 
 class MemoryLoader : public BaseLoader {
 public:
-    MemoryLoader(unsigned char* ptr) : buffer_(ptr) {}
+    MemoryLoader(unsigned char* ptr, size_t size = SIZE_MAX) : buffer_(ptr), remain_(size) {}
     virtual bool read(char *dst, int64_t size) override {
-        ::memcpy(dst, buffer_, size);
-        buffer_ += size;
+        if (nullptr == buffer_ || size < 0 || static_cast<uint64_t>(size) > remain_) {
+            return false;
+        }
+        if (size > 0) {
+            ::memcpy(dst, buffer_, static_cast<size_t>(size));
+            buffer_ += size;
+            remain_ -= static_cast<size_t>(size);
+        }
         return true;
     }
 private:
     unsigned char* buffer_ = nullptr;
+    size_t remain_ = 0;
 };
 } // namespace MNN
 #endif

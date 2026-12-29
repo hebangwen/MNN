@@ -422,7 +422,10 @@ struct markdownPrinter : public Printer {
                 else if (t.backend == 3) value = "OPENCL";
                 else if (t.backend == 7) value = "VULKAN";
                 else if (t.backend == 10) value = "HEXAGON";
-                else value = "CPU";
+                else if (t.backend == MNN_FORWARD_CANN) {
+                    value = "CANN";
+                } else
+                    value = "CPU";
             } else if (field == "test") {
                 if (t.nPrompt > 0 && t.nGenerate == 0) {
                     snprintf(buf, sizeof(buf), "pp%d", t.nPrompt);
@@ -508,16 +511,7 @@ struct jsonAggregator : public Printer {
         instances.push_back(t);
     }
 
-    ~jsonAggregator() {
-        if (instances.empty() || !fout) return;
-
-        rapidjson::StringBuffer s;
-        rapidjson::Writer<rapidjson::StringBuffer> writer(s);
-
-        // Use the first instance for common config
-        const auto& t = instances[0];
-
-        writer.StartObject();
+    static void writeSettings(rapidjson::Writer<rapidjson::StringBuffer>& writer, const TestInstance& t) {
         writer.Key("model");
         writer.String(t.modelType.c_str());
         writer.Key("modelSize");
@@ -531,11 +525,15 @@ struct jsonAggregator : public Printer {
             writer.String(t.delegate.c_str());
         } else if (t.backend == 1) {
             writer.String("METAL");
-        }
-        else if (t.backend == 3) writer.String("OPENCL");
+        } else if (t.backend == 2) {
+            writer.String("CUDA");
+        } else if (t.backend == 3) writer.String("OPENCL");
         else if (t.backend == 7) writer.String("VULKAN");
         else if (t.backend == 10) writer.String("HEXAGON");
-        else writer.String("CPU");
+        else if (t.backend == MNN_FORWARD_CANN) {
+            writer.String("CANN");
+        } else
+            writer.String("CPU");
 
         writer.Key("threads");
         writer.Int(t.threads);
@@ -551,6 +549,17 @@ struct jsonAggregator : public Printer {
         writer.Int(t.quantKv);
         writer.Key("flashAttention");
         writer.Int(t.flashAttention);
+    }
+
+    ~jsonAggregator() {
+        if (instances.empty() || !fout) return;
+
+        rapidjson::StringBuffer s;
+        rapidjson::Writer<rapidjson::StringBuffer> writer(s);
+
+        // Keep the first instance settings at the top level for existing consumers.
+        writer.StartObject();
+        writeSettings(writer, instances.front());
 
         // Store metrics as arrays to avoid duplicate keys
         writer.Key("results");
@@ -558,6 +567,11 @@ struct jsonAggregator : public Printer {
 
         for (const auto& inst : instances) {
             writer.StartObject();
+            writeSettings(writer, inst);
+            writer.Key("dynamicOption");
+            writer.Int(inst.dynamicOption);
+            writer.Key("divisionRatioSme2Neon");
+            writer.Int(inst.divisionRatioSme2Neon);
 
             // Case 1: Prefill (nPrompt > 0, nGenerate == 0)
             if (inst.nPrompt > 0 && inst.nGenerate == 0) {
@@ -906,7 +920,7 @@ static void printUsage(int /* argc */, char ** argv) {
     printf("options:\n");
     printf("  -h, --help\n");
     printf("  -m, --model <filename>                    (default: ./Qwen2.5-1.5B-Instruct/config.json)\n");
-    printf("  -a, --backends <cpu,opencl,metal,hexagon> (default: %s)\n", "cpu");
+    printf("  -a, --backends <cpu,opencl,metal,hexagon,cann> (default: %s)\n", "cpu");
     printf("  -c, --precision <n>                       (default: %s) | Note: (0:Normal(for cpu bakend, 'Normal' is 'High'),1:High,2:Low)\n", join(runtimeParamsDefaults.precision, ",").c_str());
     printf("  -t, --threads <n>                         (default: %s)\n", join(runtimeParamsDefaults.threads, ",").c_str());
     printf("  -p, --n-prompt <n>                        (default: %s) | Note: prefill-only test (ppN), no KV-cache reuse\n", join(testParamsDefaults.nPrompt, ",").c_str());
@@ -919,7 +933,7 @@ static void printUsage(int /* argc */, char ** argv) {
     printf("  -load, --loading-time <true|false>        (default: %s)\n", "true");
     printf("  -dyo, --dynamicOption <n>                 (default: 0) | Note: if set 8, trades higher memory usage for better decoding performance\n");
     printf("  -mr, --mixedSme2NeonRatio <n>             (default: 41) | Note: This parameter is intended to optimize multi-threaded inference performance on backends that support Arm SME instructions. The optimal ratio may vary across different models; we recommend trying values such as 41, 49, 33.\n");
-    printf("  -qa, --quant-attention <n>               (default: 0) | Note: KV cache quantization mode (0=no-quant, 1=QK-int8, 2=QKV-int8, 3=QK-TQ3, 4=QKV-TQ3, 5=QK-TQ4, 6=QKV-TQ4)\n");
+    printf("  -qa, --quant-attention <n>               (default: 0) | Note: KV cache quantization mode (0=no-quant, 1=QK-int8, 2=QKV-int8, 3=QK-TQ3, 4=QKV-TQ3, 5=QK-TQ4, 6=QKV-TQ4, 7=KV-E4M3 on Metal)\n");
     printf("  -fa, --flash-attention <0|1>              (default: 1) | Note: 1=enable flash attention, 0=disable\n");
     printf("  -j, --json <filename>                     (default: llm_bench.json) | Note: if set, output result to a JSON file\n");
     printf("  --profile                                 Enable operator-level profiling to print detailed timing statistics\n");
@@ -997,6 +1011,8 @@ static bool parseCmdParams(int argc, char ** argv, RuntimeParameters & runtimePa
                     p.emplace_back(7);
                 } else if (type == "hexagon") {
                     p.emplace_back(10);
+                } else if (type == "cann") {
+                    p.emplace_back(MNN_FORWARD_CANN);
                 } else {
                     p.emplace_back(0);
                 }
@@ -1190,7 +1206,7 @@ static Llm* buildLLM(const std::string& config_path, int backend, int memory, in
     llmPtr->set_config(R"({"reuse_kv":false})");
     std::map<int, std::string> lever = {{0,"normal"}, {1, "high"}, {2, "low"}};
     std::map<int, std::string> backend_type = {
-        {0, "cpu"}, {1, "metal"}, {2, "cuda"}, {3, "opencl"}, {7, "vulkan"}, {10, "hexagon"}};
+        {0, "cpu"}, {1, "metal"}, {2, "cuda"}, {3, "opencl"}, {7, "vulkan"}, {10, "hexagon"}, {MNN_FORWARD_CANN, "cann"}};
     std::map<bool, std::string> mmap = {{true,"true"}, {false, "false"}};
 
     bool setSuccess = true;

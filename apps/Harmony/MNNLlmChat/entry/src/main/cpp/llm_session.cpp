@@ -229,6 +229,16 @@ void LlmSession::load(const std::string& configPath, const std::string& runtimeC
         return;
     }
 
+    // Release the previous model (and its CANN ION banks / GPU buffers) before loading the new
+    // one, otherwise two models coexist in device memory and can hit the OS ION quota.
+    if (mLlm) {
+        mLlm.reset();
+        mLoadIdentity.clear();
+        mLoadMs = 0.0;
+        std::lock_guard<std::mutex> configLock(mConfigMutex);
+        mConfigDump.clear();
+    }
+
     const auto start = std::chrono::steady_clock::now();
     std::unique_ptr<Llm> llm(Llm::createLLM(configPath));
     if (!llm) {
@@ -248,6 +258,17 @@ void LlmSession::load(const std::string& configPath, const std::string& runtimeC
     {
         std::lock_guard<std::mutex> configLock(mConfigMutex);
         mConfigDump = mLlm->dump_config();
+    }
+    // One-time runtime warmup (op resize, allocator and thread-pool spin-up) so the first
+    // user message does not pay it; mirrors the benchmark's discarded warmup iteration.
+    {
+        auto warmupCancel = std::make_shared<std::atomic<bool>>(false);
+        BenchmarkStreamBuffer warmupBuffer(mLlm.get(), warmupCancel);
+        std::ostream warmupOut(&warmupBuffer);
+        std::vector<int> warmupPrompt(8, 500);
+        mLlm->response(warmupPrompt, &warmupOut, "", 1);
+        mLlm->reset();
+        prepareForResponse();
     }
     mLoadIdentity = loadIdentity;
     mLoadMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();

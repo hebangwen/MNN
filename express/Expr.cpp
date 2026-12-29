@@ -8,6 +8,7 @@
 
 #define FLATBUFFERS_PREFER_PRINTF
 #include <stack>
+#include <unordered_set>
 #include "core/OpCommonUtils.hpp"
 #include <MNN/expr/Expr.hpp>
 #include <MNN/expr/Executor.hpp>
@@ -97,11 +98,17 @@ bool VARP::fix(VARP::InputType type) const {
     auto tensor = Tensor::clone(inputTensor);
     VARP newVARP = Express::Variable::create(Express::Expr::create(tensor, true));
     newVARP->expr().first->mType = type;
+    auto& runtime = inside->mCache->getSession()->getRuntime();
     auto& pipelineInfo = inside->mCache->getSession()->getPipelineInfo(0);
-    if (TensorUtils::getDescribeOrigin(tensor)->getBackend() == pipelineInfo.first.cache.first.get()) {
-        newVARP->expr().first->inside()->mHoldBackend = pipelineInfo.first.cache.first;
-    } else if (TensorUtils::getDescribeOrigin(tensor)->getBackend() == pipelineInfo.first.cache.second.get()) {
-        newVARP->expr().first->inside()->mHoldBackend = pipelineInfo.first.cache.second;
+    if (TensorUtils::getDescribeOrigin(tensor)->getBackend() == pipelineInfo.backend.primary.get()) {
+        auto iter = runtime.first.find(pipelineInfo.backend.info.type);
+        if (iter != runtime.first.end()) {
+            newVARP->expr().first->inside()->mHoldRuntime = iter->second;
+        }
+        newVARP->expr().first->inside()->mHoldBackend = pipelineInfo.backend.primary;
+    } else if (TensorUtils::getDescribeOrigin(tensor)->getBackend() == pipelineInfo.backend.backup.get()) {
+        newVARP->expr().first->inside()->mHoldRuntime = runtime.second;
+        newVARP->expr().first->inside()->mHoldBackend = pipelineInfo.backend.backup;
     }
     Variable::replace(VARP(mContent), newVARP);
     inputTensor->wait(MNN::Tensor::MAP_TENSOR_READ, true);
@@ -1279,6 +1286,9 @@ void Variable::save(const std::vector<VARP>& vars, NetT* dest) {
     }
     bool staticModel = ExecutorScope::Current()->getLazyMode() == Executor::LAZY_CONTENT;
 
+    // Reserve explicit names first: an unnamed intermediate can share its op's
+    // name with a named graph output (e.g. Conv followed by Squeeze).
+    std::unordered_set<std::string> tensorNames(dest->tensorName.begin(), dest->tensorName.end());
     // Fill Empty Tensor Name With Default Op Name
     for (int index = 0; index < executeOrder.size(); ++index) {
         auto expr = executeOrder[index];
@@ -1287,11 +1297,13 @@ void Variable::save(const std::vector<VARP>& vars, NetT* dest) {
         for (int v=0; v<expr->outputSize(); ++v) {
             auto subindex = tensorIndexOffset + v;
             if (dest->tensorName[subindex].empty()) {
-                if (v == 0) {
-                    dest->tensorName[subindex] = op->name;
-                } else {
-                    dest->tensorName[subindex] = op->name + numberToString(v);
+                auto baseName = v == 0 ? op->name : op->name + numberToString(v);
+                auto name = baseName;
+                int suffix = 1;
+                while (!tensorNames.insert(name).second) {
+                    name = baseName + "__mnn_internal_" + numberToString(suffix++);
                 }
+                dest->tensorName[subindex] = name;
             }
             auto tensor = expr->inside()->mOutputTensors[v];
 

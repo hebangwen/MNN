@@ -97,11 +97,19 @@ ConvertMatMulToConv2D::ConvertMatMulToConv2D() {
                 numberOutput = weightInfo->dim[0];
             }
             auto biasInfo = bias->getInfo();
-            if (nullptr == biasInfo) {
+            if (nullptr == biasInfo || numberOutput <= 0 || biasInfo->size != numberOutput) {
                 return false;
             }
-            if (biasInfo->size != numberOutput) {
+            // A fused bias varies only along the last axis and cannot increase the output rank.
+            const auto& biasShape = biasInfo->dim;
+            if (!biasShape.empty() && biasShape.back() != numberOutput) {
                 return false;
+            }
+            if (biasShape.size() > 1) {
+                auto matmulInfo = input->getInfo();
+                if (nullptr == matmulInfo || biasShape.size() > matmulInfo->dim.size()) {
+                    return false;
+                }
             }
             // input shape may be change, don't fuse
             if (bias->expr().first->inputType() == VARP::InputType::INPUT) {
@@ -174,6 +182,9 @@ ConvertMatMulToConv2D::ConvertMatMulToConv2D() {
         auto fold = [this](EXPRP expr) -> bool {
             auto* param     = expr->get()->main_as_MatMul();
             bool transposeA = param->transposeA();
+            if (transposeA) {
+                return false;
+            }
             bool transposeB = param->transposeB();
 
             VARP input  = expr->inputs().at(0);
@@ -360,7 +371,7 @@ ConvertMatMulToConv2D::ConvertMatMulToConv2D() {
                 reshapeVar = _Squeeze(reshapeVar, {0});
             }
             if (needSqueezeB) {
-                reshapeVar = _Squeeze(reshapeVar, {1});
+                reshapeVar = _Squeeze(reshapeVar, {-1});
             }
             reshapeVar->setName(expr->outputName(0));
             Expr::replace(expr, reshapeVar->expr().first);

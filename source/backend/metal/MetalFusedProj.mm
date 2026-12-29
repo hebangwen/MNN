@@ -11,6 +11,7 @@
 #import "backend/metal/MetalExecution.hpp"
 #ifdef MNN_LOW_MEMORY
 #import "backend/metal/MetalConv1x1WQuant.hpp"
+#import "backend/metal/MetalAttention.hpp"
 #import "backend/metal/MetalEnv.hpp"
 #import "ConvSimdGroupShader.hpp"
 #endif
@@ -20,12 +21,19 @@
 #import "core/TensorUtils.hpp"
 #import "core/Macro.h"
 #include <algorithm>
+#ifdef MNN_EXPERT_STREAMING
+#include "core/IndexedLinearCommon.hpp"
+#endif
 #include <array>
 #include <cstring>
 #include "MetalShaderSource.hpp"
 
 #if MNN_METAL_ENABLED
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
+
+#ifdef MNN_EXPERT_STREAMING
+#import "MetalRoutePrefetch.hpp"
+#endif
 
 namespace MNN {
 
@@ -118,7 +126,13 @@ static int gateUpSiluSplitK(int blockCount, int quadsPerBlock) {
 
 class MetalFusedProj : public MetalExecution, public MetalBackend::FusedProjFusionHost {
 public:
+#ifdef MNN_EXPERT_STREAMING
+    int mPrefetchLayer = -1;
+#endif
     MetalFusedProj(Backend *backend, const MNN::Op *op, bool eager = true) : MetalExecution(backend) {
+#ifdef MNN_EXPERT_STREAMING
+        mPrefetchLayer = metalPrefetchParseLayer(op && op->name() ? op->name()->c_str() : nullptr);
+#endif
         auto param  = op->main_as_FusedLinearParam();
         mIsGateUp   = param->act_silu_mul();
         mHasLn      = param->has_ln() && param->ln() != nullptr;
@@ -135,7 +149,7 @@ public:
         auto metalBackend = static_cast<MetalBackend *>(backend);
         for (int i = 0; i < mNumConvs; ++i) {
             auto conv   = mParam->convs()->GetAs<Convolution2D>(i);
-            auto convOp = _wrapConv(conv, mChildFormat);
+            auto convOp = _wrapConv(conv, mChildFormat, i);
             // The conv creator inspects the input tensor for dispatch; feed
             // shaped dummies (weights load from the op, not the tensors).
             std::shared_ptr<Tensor> dummyIn(
@@ -152,6 +166,16 @@ public:
             }
             mConvs.emplace_back(static_cast<MetalExecution *>(exe));
         }
+#ifdef MNN_EXPERT_STREAMING
+        if (mHasLn && (metalBackend->buildingStaticWeights() || metalBackend->reusingStaticWeights())) {
+            auto resource = MetalLayerNorm::makeResource(backend, mParam->ln());
+            if (!resource) {
+                mValid = false;
+                return;
+            }
+            mLn.reset(new MetalLayerNorm(backend, std::move(resource), mPrefetchLayer));
+        }
+#endif
     }
     virtual ~MetalFusedProj() = default;
 
@@ -170,7 +194,7 @@ public:
         // mMulSilu / mLn children are re-created lazily on first onResize.
         std::unique_ptr<MetalFusedProj> clone(new MetalFusedProj(bn, op, /*eager=*/false));
         for (int i = 0; i < mNumConvs; ++i) {
-            const Op* convOp = clone->_wrapConv(clone->mParam->convs()->GetAs<Convolution2D>(i), mChildFormat);
+            const Op* convOp = clone->_wrapConv(clone->mParam->convs()->GetAs<Convolution2D>(i), mChildFormat, i);
             Execution* childClone = nullptr;
             if (!mConvs[i]->onClone(bn, convOp, &childClone) || nullptr == childClone ||
                 !childClone->valid()) {
@@ -178,6 +202,13 @@ public:
                 return false;
             }
             clone->mConvs.emplace_back(static_cast<MetalExecution *>(childClone));
+        }
+        if (mLn) {
+            Execution* lnClone = nullptr;
+            if (!mLn->onClone(bn, op, &lnClone) || !lnClone) {
+                return false;
+            }
+            clone->mLn.reset(static_cast<MetalLayerNorm*>(lnClone));
         }
         *dst = clone.release();
         MNN_METAL_PROFILE_REGISTER_CLONE(bn, op, *dst);
@@ -187,6 +218,11 @@ public:
     virtual ErrorCode onResize(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs) override {
         auto backend = static_cast<MetalBackend *>(this->backend());
 #ifdef MNN_LOW_MEMORY
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+        mValueCache.reset();
+        const bool hadFp8Pack = mFp8InputPack.acquired;
+        mFp8InputPack.acquired = false;
+#endif
         mDecode = DecodePlan();
         mMultiProjPrefill = MultiProjPrefillPlan();
         mGroupStamp = 0;
@@ -242,7 +278,16 @@ public:
         }
         bool hasGateBuf = false;
         bool hasUpBuf = false;
+        bool releasedPacks = false;
         auto releaseIntermediates = [&]() {
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR) && defined(MNN_LOW_MEMORY)
+            if (!releasedPacks) {
+                if (mFp8InputPack.acquired) {
+                    backend->onReleaseBuffer(mFp8InputPack.tensor.get(), Backend::DYNAMIC);
+                }
+                releasedPacks = true;
+            }
+#endif
             if (hasUpBuf) {
                 backend->onReleaseBuffer(mUp.get(), Backend::DYNAMIC);
                 hasUpBuf = false;
@@ -276,6 +321,9 @@ public:
                     upWq->quantLayoutCompatible(gateWq)) {
                     upWq->requestPrefillSiluMul(nullptr);
                     upWq->requestPrefillGateUpDual(gateWq);
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+                    upWq->requestFp8InputPack(&mFp8InputPack);
+#endif
                     err = mConvs[1]->onResize({projInput}, {outputs[0]});
                     mPrefillDualFused = err == NO_ERROR && upWq->prefillGateUpDualFused();
                 }
@@ -285,12 +333,20 @@ public:
                         return OUT_OF_MEMORY;
                     }
                     hasGateBuf = true;
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+                    if (gateWq != nullptr) {
+                        gateWq->requestFp8InputPack(&mFp8InputPack);
+                    }
+#endif
                     err = mConvs[0]->onResize({projInput}, {mGate.get()});
                     if (err == NO_ERROR && upWq != nullptr && hidden->length(0) >= 2) {
                         // Offer the up projection the group's MUL_SILU directly into outputs[0];
                         // mGate stays acquired while outputs[0] is live to prevent aliasing.
                         upWq->requestPrefillSiluMul(mGate.get());
                         upWq->requestPrefillGateUpDual(nullptr);
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+                        upWq->requestFp8InputPack(&mFp8InputPack);
+#endif
                         err = mConvs[1]->onResize({projInput}, {outputs[0]});
                         mPrefillSiluFused = err == NO_ERROR && upWq->prefillSiluMulFused();
                     }
@@ -303,6 +359,9 @@ public:
                         if (upWq != nullptr) {
                             upWq->requestPrefillSiluMul(nullptr);
                             upWq->requestPrefillGateUpDual(nullptr);
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+                            upWq->requestFp8InputPack(&mFp8InputPack);
+#endif
                         }
                         err = mConvs[1]->onResize({projInput}, {mUp.get()});
                     }
@@ -329,16 +388,52 @@ public:
                 }
             } else {
                 for (int i = 0; i < mNumConvs && err == NO_ERROR; ++i) {
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR) && defined(MNN_LOW_MEMORY)
+                    if (auto *wq = _asWQuant(mConvs[i].get())) {
+                        wq->requestFp8InputPack(&mFp8InputPack);
+                    }
+#endif
                     err = mConvs[i]->onResize({projInput}, {outputs[i]});
                 }
             }
         }
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR) && defined(MNN_LOW_MEMORY)
+        if (err == NO_ERROR && mHasLn && mFp8InputPack.acquired) {
+            const int firstConsumer = mPrefillDualFused ? 1 : 0;
+            bool allShare = true;
+            for (int i = firstConsumer; i < mNumConvs; ++i) {
+                auto *wq = _asWQuant(mConvs[i].get());
+                allShare = allShare && wq != nullptr && wq->sharesFp8InputPack(mFp8InputPack);
+            }
+            if (allShare && mLn->useFp8Output(mFp8InputPack.tensor.get(), mFp8InputPack.area, mFp8InputPack.packedK)) {
+                for (int i = firstConsumer; i < mNumConvs; ++i) {
+                    _asWQuant(mConvs[i].get())->setFp8InputPackReady();
+                }
+            }
+        }
+        if (hadFp8Pack || mFp8InputPack.acquired) {
+            ++mResizeGeneration;
+        }
+#endif
         releaseIntermediates();
 #ifdef MNN_LOW_MEMORY
         if (err == NO_ERROR) {
             // Registered on every successful resize: the backend clears the
             // registry in onResizeBegin.
             mProjOutputs.assign(outputs.begin(), outputs.begin() + mNumProjOut);
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+            const auto desc = TensorUtils::getDescribe(outputs[0]);
+            mPrivateSilu = (mPrefillSiluFused || mPrefillDualFused) && desc->useCount == 1 &&
+                           desc->usage == Tensor::InsideDescribe::NORMAL &&
+                           !desc->storageRoot && desc->dimensionFormat == MNN_DATA_FORMAT_NC4HW4;
+            // Pipeline decrements useCount after each reader, so test exclusivity at the producer.
+            mPrivateQkv = !mRowMul && !mIsGateUp && mNumConvs == 3;
+            for (int i = 0; mPrivateQkv && i < 3; ++i) {
+                auto d = TensorUtils::getDescribe(outputs[i]);
+                mPrivateQkv = d->useCount == 1 && d->usage == Tensor::InsideDescribe::NORMAL &&
+                              !d->storageRoot && d->dimensionFormat == MNN_DATA_FORMAT_NC4HW4;
+            }
+#endif
             mProjInput     = projInput;
             mLnResidualIn  = mHasLn ? inputs[0] : nullptr;
             mLnHiddenIn    = mHasLn ? inputs[1] : nullptr;
@@ -348,6 +443,43 @@ public:
 #endif
         return err;
     }
+
+#ifdef MNN_LOW_MEMORY
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+    bool canRecordEncode() const override {
+        return mValueCache.expired();
+    }
+
+    void tryValueCache(const Tensor* value, const std::shared_ptr<MetalBackend::RopeKey>& link) override {
+        if (!mPrivateQkv || mProjOutputs[0] != link->queryInput || mProjOutputs[1] != link->keyInput ||
+            mProjOutputs[2] != value) {
+            return;
+        }
+        for (int i = 0; i < 3; ++i) {
+            auto conv = _asWQuant(mConvs[i].get());
+            if (!conv) return;
+            mQkvPipelines[i] = conv->rowOutputPipeline(value->length(0), mProjInput->channel(),
+                                                       mProjOutputs[i]->channel());
+            if (!mQkvPipelines[i]) return;
+        }
+        mValueCache = link;
+        ++mResizeGeneration;
+    }
+
+    bool tryFp8Output(const Tensor* input, int area, int channels) override {
+        if (!mPrivateSilu || mProjOutputs[0] != input || TensorUtils::getDescribe(input)->useCount != 1) {
+            return false;
+        }
+        auto up = _asWQuant(mConvs[1].get());
+        if (!up || !up->usePackedSiluOutput(area, mProjInput->channel(), channels)) {
+            return false;
+        }
+        mPrivateSilu = false;
+        ++mResizeGeneration;
+        return true;
+    }
+#endif
+#endif
 
     // Run after allocator compute(), when the planned buffer ranges are known.
     virtual void setupFusion() override {
@@ -446,6 +578,18 @@ public:
             encodeMultiProjPrefill(projInput, outputs, encoder);
             return;
         }
+#ifdef MNN_EXPERT_STREAMING
+        if ((steps & RunDecodeGroup) && mDecode.kind == DecodeKind::QKV &&
+            inputs.size() == 2 && outputs.size() == 5) {
+            auto metal = static_cast<MetalBackend*>(backend());
+            if (WeightStreamingPolicy::fromBackend(metal) != nullptr) {
+                auto& hub = metal->routePrefetchHub();
+                if (hub.encodeShadowAndSignal(metal, mPrefetchLayer, inputs[0], inputs[1])) {
+                    encoder = metal->encoder_for_net();
+                }
+            }
+        }
+#endif
         if (steps & RunDecodeGroup) {
 #if MNN_METAL_OP_PROFILE
             auto metal = static_cast<MetalBackend*>(backend());
@@ -475,6 +619,30 @@ public:
             return;
         }
         if (steps & RunProjections) {
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR) && defined(MNN_LOW_MEMORY)
+            if (auto link = mValueCache.lock()) {
+                link->rowInputs = false;
+                Tensor* value = nullptr;
+                if (std::equal(mProjOutputs.begin(), mProjOutputs.end(), outputs.begin())) {
+                    mEncodeStatus = link->consumer->prepareProjectionValue(value);
+                    if (mEncodeStatus != NO_ERROR) return;
+                }
+                if (value) {
+#if MNN_METAL_OP_PROFILE
+                    auto metal = static_cast<MetalBackend*>(backend());
+                    encoder = metal->encoder_for_net();
+                    metal->profileMarkOp(this);
+                    metal->setProfileSubtag("qkv_row");
+#endif
+                    for (int i = 0; i < 3; ++i) {
+                        _asWQuant(mConvs[i].get())->encodeProjection({projInput}, {i == 2 ? value : outputs[i]},
+                                                                   encoder, mQkvPipelines[i]);
+                    }
+                    link->rowInputs = true;
+                    return;
+                }
+            }
+#endif
             for (int i = 0; i < mNumConvs; ++i) {
                 if (!runChild(mConvs[i].get(), {projInput}, {outputs[i]})) {
                     return;
@@ -499,6 +667,16 @@ public:
     virtual bool onReplayUpdate(const std::vector<Tensor *> &inputs,
                                 const std::vector<Tensor *> &outputs) override {
         const auto steps = dispatchSteps();
+#if defined(MNN_EXPERT_STREAMING) && defined(MNN_LOW_MEMORY)
+        if ((steps & RunDecodeGroup) && mDecode.kind == DecodeKind::QKV &&
+            inputs.size() == 2 && outputs.size() == 5) {
+            auto metal = static_cast<MetalBackend*>(backend());
+            if (WeightStreamingPolicy::fromBackend(metal) != nullptr &&
+                metal->routePrefetchHub().canPrefetchLayer(metal, mPrefetchLayer)) {
+                return false;
+            }
+        }
+#endif
         // Check before MetalReplay dereferences any annotated internal tensors.
         if (mRecordedGeneration != mResizeGeneration || mRecordedSteps != steps) {
             return false;
@@ -981,7 +1159,13 @@ private:
         if (nil == plan.pipeline || !ensureDecodeSegments(metal)) {
             return false;
         }
-        if ((q.bits == 2 || q.bits == 3 || q.bits == 4 || q.bits == 8) && (count == 3 || count == 4)) {
+        bool mergeWeights = count == 3 || count == 4;
+#ifdef MNN_EXPERT_STREAMING
+        if (count == 4 && WeightStreamingPolicy::fromBackend(metal)) {
+            mergeWeights = false;
+        }
+#endif
+        if (mergeWeights && (q.bits == 2 || q.bits == 3 || q.bits == 4 || q.bits == 8)) {
             prepareQKVWeights(metal, plan); // optional: the pipeline also accepts separate buffers
         }
         const bool p4 = count >= 4;
@@ -1184,7 +1368,7 @@ private:
         TensorUtils::getDescribe(t.get())->dimensionFormat = fmt;
         return true;
     }
-    const Op *_wrapConv(const Convolution2D *conv, MNN_DATA_FORMAT fmt) {
+    const Op *_wrapConv(const Convolution2D *conv, MNN_DATA_FORMAT fmt, int member) {
         std::unique_ptr<flatbuffers::FlatBufferBuilder> builder(new flatbuffers::FlatBufferBuilder(1024));
         std::unique_ptr<Convolution2DT> convT(conv->UnPack());
         auto convOffset = Convolution2D::Pack(*builder, convT.get());
@@ -1193,7 +1377,19 @@ private:
         if (mFusedOp->externalPath() != nullptr) {
             externalPath = builder->CreateString(mFusedOp->externalPath()->str());
         }
+#ifdef MNN_EXPERT_STREAMING
+        flatbuffers::Offset<flatbuffers::String> name;
+        const auto domain = WeightStreamingPolicy::fromBackend(backend());
+        if (domain && domain->weights && mFusedOp->name() && mFusedOp->name()->size()) {
+            name = builder->CreateString("@fused:" + std::to_string(member) + ":" + mFusedOp->name()->str());
+        }
+#endif
         OpBuilder opB(*builder);
+#ifdef MNN_EXPERT_STREAMING
+        if (!name.IsNull()) {
+            opB.add_name(name);
+        }
+#endif
         opB.add_type(OpType_Convolution);
         opB.add_main(convOffset.Union());
         opB.add_main_type(OpParameter_Convolution2D);
@@ -1240,7 +1436,7 @@ private:
         if ((int)mConvs.size() != mNumConvs) {
             mConvs.clear();
             for (int i = 0; i < mNumConvs; ++i) {
-                auto convOp = _wrapConv(mParam->convs()->GetAs<Convolution2D>(i), fmt);
+                auto convOp = _wrapConv(mParam->convs()->GetAs<Convolution2D>(i), fmt, i);
                 Tensor *childOut = mIsGateUp ? (i == 0 ? mGate.get() : mUp.get()) : outputs[i];
                 Execution *exe = backend->onCreate({projInput}, {childOut}, convOp);
                 if (exe == nullptr || !exe->valid()) {
@@ -1286,6 +1482,13 @@ private:
     int mRecordedGeneration = -1;
     unsigned mRecordedSteps = 0;
 #ifdef MNN_LOW_MEMORY
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+    MetalConv1x1WQuant::Fp8InputPack mFp8InputPack;
+    bool mPrivateSilu = false;
+    std::weak_ptr<MetalBackend::RopeKey> mValueCache;
+    id<MTLComputePipelineState> mQkvPipelines[3] = {};
+    bool mPrivateQkv = false;
+#endif
     DecodePlan mDecode;
     MultiProjPrefillPlan mMultiProjPrefill;
     std::array<MetalConv1x1WQuant::QuantMember, 5> mDecodeMembers;

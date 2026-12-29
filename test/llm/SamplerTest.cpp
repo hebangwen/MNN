@@ -13,6 +13,7 @@
 #include "sampler.hpp"
 #include <MNN/expr/Expr.hpp>
 #include <MNN/expr/ExprCreator.hpp>
+#include <limits>
 #include <set>
 
 using namespace MNN::Transformer;
@@ -257,5 +258,65 @@ class SamplerTfsNoTrimTest : public MNNTestCase {
     }
 };
 MNNTestSuiteRegister(SamplerTfsNoTrimTest, "llm/sampler_tfs_no_trim");
+
+class SamplerNonFiniteTest : public MNNTestCase {
+    bool run(int /* precision */) override {
+        const float nan = std::numeric_limits<float>::quiet_NaN();
+        const float inf = std::numeric_limits<float>::infinity();
+        SamplerState state;
+        state.logits = {nan, 0.0f, -inf, 0.0f};
+        state.ensureProbs(1.0f);
+        MNNTEST_ASSERT(state.probs == std::vector<float>({0.0f, 0.5f, 0.0f, 0.5f}));
+        state.invalidateProbs();
+        state.logits = {inf, nan, 1.0f, inf};
+        state.ensureProbs(1.0f);
+        MNNTEST_ASSERT(state.probs == std::vector<float>({0.5f, 0.0f, 0.0f, 0.5f}));
+        state.invalidateProbs();
+        state.logits = {0.0f, 1.0f};
+        state.ensureProbs(nan);
+        MNNTEST_ASSERT(state.probs == std::vector<float>({0.0f, 1.0f}));
+
+        // Use enough candidates to exercise the partition loop in typical sampling.
+        auto cfg = makeConfig(R"({"sampler_type":"typical","typical":0.95,"temperature":1.0})");
+        Sampler sampler(std::make_shared<LlmContext>(), cfg);
+        std::vector<float> logits(40, nan);
+        int token = sampler.sample(makeLogits(logits));
+        MNNTEST_ASSERT(token >= 0 && token < 40);
+        logits[17] = 1.0f;
+        MNNTEST_ASSERT(sampler.sample(makeLogits(logits)) == 17);
+        return true;
+    }
+};
+MNNTestSuiteRegister(SamplerNonFiniteTest, "llm/sampler_non_finite");
+
+// --------------------------------------------------------------------------
+// Every config that ends in a temperature draw honors "temperature". topK,
+// penalty with penalty_sampler "temperature", and mixed lists without a
+// temperature-reading sampler used to draw at the 0.8 struct default.
+// --------------------------------------------------------------------------
+class SamplerConfiguredTemperatureTest : public MNNTestCase {
+    bool run(int /* precision */) override {
+        auto ctx = std::make_shared<LlmContext>();
+        const char* configs[] = {
+            R"({"sampler_type":"topK","topK":2,"temperature":0.01})",
+            R"({"sampler_type":"penalty","penalty_sampler":"temperature","temperature":0.01})",
+            R"({"sampler_type":"mixed","mixed_samplers":["topK"],"topK":2,"temperature":0.01})",
+            R"({"sampler_type":"mixed","mixed_samplers":["penalty","topK"],"topK":2,"temperature":0.01})",
+        };
+        for (auto json : configs) {
+            Sampler s(ctx, makeConfig(json));
+            // At temperature 0.01 token 1 has probability about exp(-50); at 0.8 it is about 35%.
+            for (int i = 0; i < 200; i++) {
+                int tok = s.sample(makeLogits({1.0f, 0.5f, 0.0f}));
+                if (tok != 0) {
+                    MNN_ERROR("%s drew token %d\n", json, tok);
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+};
+MNNTestSuiteRegister(SamplerConfiguredTemperatureTest, "llm/sampler_configured_temperature");
 
 #endif // MNN_BUILD_LLM

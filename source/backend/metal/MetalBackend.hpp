@@ -12,7 +12,14 @@
 #include "core/Backend.hpp"
 #include "core/BufferAllocator.hpp"
 #include "core/TensorUtils.hpp"
+#ifdef MNN_EXPERT_STREAMING
+#include "core/OffloadWeights.hpp"
+#include "core/IndexedLinearCommon.hpp"
+#include "core/ModuleContext.hpp"
+#include "core/ExpertOffload.hpp"
+#endif
 #include <atomic>
+#include <mutex>
 #include "MNN_generated.h"
 #include "MetalDefine.h"
 #include "MetalEnv.hpp"
@@ -36,8 +43,24 @@ void MetalOpProfileFlush();
 #if MNN_METAL_ENABLED
 namespace MNN {
 
+// Native E4M3 pack/unpack and tensor operands require Metal Shading Language 4.1.
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR) && \
+    ((defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000) || \
+     (defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED >= 270000))
+#define MNN_METAL_FP8_SDK_AVAILABLE 1
+#endif
+
+inline void setFp8LanguageVersion(MTLCompileOptions *options) {
+#ifdef MNN_METAL_FP8_SDK_AVAILABLE
+    if (@available(macOS 27.0, iOS 27.0, *)) {
+        options.languageVersion = MTLLanguageVersion4_1;
+    }
+#endif
+}
+
 class MetalConvolution1x1; // forward declaration for Gate/Up fusion
 class MetalRaster;         // forward declaration for the gated-norm fold leader
+class AttentionBufExecution;
 
 // Compile with -DMNN_SESSION_CPU_TRACE: cumulative CPU-side timers for the op encode path
 // and command-buffer waits, printed at process exit. Quantifies the
@@ -53,9 +76,9 @@ struct MetalCpuTrace {
     // Blocking waits on the last-committed command buffer.
     std::atomic<uint64_t> waitNs{0};
     std::atomic<uint64_t> waitCalls{0};
-    // per-site wait attribution: 0=resizeFence 1=d2h 2=h2d 3=onSync
-    std::atomic<uint64_t> waitSiteNs[4]{};
-    std::atomic<uint64_t> waitSiteCalls[4]{};
+    // per-site wait attribution: 0=resizeFence 1=d2h 2=h2d 3=onSync 4=streaming waves
+    std::atomic<uint64_t> waitSiteNs[5]{};
+    std::atomic<uint64_t> waitSiteCalls[5]{};
     // GPU-side utilization: per-command-buffer busy time and inter-buffer gaps
     std::atomic<uint64_t> gpuBusyNs{0};
     std::atomic<uint64_t> gpuGapNs{0};
@@ -93,7 +116,7 @@ class MetalRuntime : public Runtime {
 public:
     friend class MetalBackend;
     virtual ~ MetalRuntime();
-    
+
     void *context() const {
         return mContext;
     }
@@ -108,6 +131,21 @@ public:
     bool supportSimdGroupMatrix() const {
         return mSimdGroupMatrix;
     }
+    // MTLGPUFamilyApple11 = M6/A20 Pro and later.
+    bool supportFp8Compute() const {
+#ifdef MNN_METAL_FP8_SDK_AVAILABLE
+        return mSupportNativeFp8;
+#else
+        return false;
+#endif
+    }
+
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+    // Raw E4M3 weights only require device support. Optional conversion also needs the compute preference.
+    bool prefersFp8Compute() const {
+        return supportFp8Compute() && hint().floatComputeFormat == FloatFormat::FP8_E4M3;
+    }
+#endif
 
     // ---- Layer 2: hardware identity ----
     // Chip tiers key on layer 2 alone; layer-1 capabilities are checked at
@@ -128,7 +166,7 @@ public:
     bool userSync() const {
         return mUserSync;
     }
-    
+
     std::pair<const void*, size_t> makeCache(TunedInfo* info);
     bool setCache(std::pair<const void*, size_t> cache);
     id<MTLComputePipelineState> findPipeline(const std::vector<std::string>& keys) const;
@@ -169,11 +207,13 @@ public:
                                const MNN::Op* op) override;
     virtual bool onMeasure(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
                                         const MNN::Op* op, Runtime::OpInfo& dstInfo) const override;
+#ifdef MNN_EXPERT_STREAMING
+    virtual ErrorCode onGetExpertWeightLayout(const BackendConfig& config, ExpertWeightLayout& layout) const override;
+#endif
     SingleBufferWithAllocator* buffer(int index) const {
         return &mDynamic[index];
     }
     BufferAllocator* createDynamicAllocator(int index, bool secondResize) const;
-    mutable id<MTLCommandBuffer> _waiting = nil;
 
     size_t maxThreadSize() const {
         return mMaxThreadSize;
@@ -218,6 +258,9 @@ private:
     bool mSimdGroupReduce = false;
     bool mSimdGroupMatrix = false;
     bool mMetal4TensorApi = false;
+#ifdef MNN_METAL_FP8_SDK_AVAILABLE
+    bool mSupportNativeFp8 = false;
+#endif
     // Layer 2: hardware identity.
     MetalGpuInfo mGpuInfo;
     // Final capabilities shared by all backends of this runtime.
@@ -226,7 +269,9 @@ private:
     // Sticky session failure (e.g. iOS discarded the buffer under memory
     // pressure). Never auto-reset: later device->host reads would return
     // garbage otherwise. onSync gates on it.
-    mutable bool mCommandBufferFailed = false;
+    mutable std::atomic<bool> mCommandBufferFailed{false};
+    mutable std::mutex mWaitingMutex;
+    mutable id<MTLCommandBuffer> _waiting = nil;
 };
 
 
@@ -244,14 +289,14 @@ public:
     private:
         id<MTLBuffer> mBuffer;
     };
-    
+
     MetalRuntimeAllocator(id<MTLDevice> device): mDevice(device) {
         // Do nothing
     }
     virtual ~ MetalRuntimeAllocator() = default;
     virtual MemChunk onAlloc(size_t size, size_t align) override;
     virtual void onRelease(MemChunk ptr) override;
-    
+
 private:
     id<MTLDevice> mDevice;
 };
@@ -278,11 +323,33 @@ public:
      */
     static void addCreator(OpType type, Creator *creator);
     static void setTensor(const MNN::Tensor* tensor, id<MTLComputeCommandEncoder> encoder, int index);
+    static void setTensor(const MNN::Tensor* tensor, id<MTLComputeCommandEncoder> encoder, int index,
+                          size_t byteOffset);
     static void setMem(const MemChunk& chunk, id<MTLComputeCommandEncoder> encoder, int index);
     static uint8_t* getMemPtr(const MemChunk& chunk);
     static void setBuffer(id<MTLBuffer> buffer, int offset, id<MTLComputeCommandEncoder> encoder, int index);
     static std::pair<id<MTLBuffer>, int> getBuffer(const MNN::Tensor* tensor);
     size_t getTensorSizeInBytes(const Tensor* tensor) const;
+    bool reusingStaticWeights() const;
+    bool isStaticWeightCached() const;
+    bool buildingStaticWeights() const;
+#ifdef MNN_EXPERT_STREAMING
+    struct MetalRoutePrefetchHub& routePrefetchHub();
+    class MetalExpertExecutor& expertExecutor();
+    WeightStreamingResource* onCreateWeightStreamingResource() override;
+    struct WeightCheckpoint {
+        uint32_t slot, layoutSlot;
+        size_t bindings, layouts, ranges, chunks;
+    };
+    WeightCheckpoint weightCheckpoint() const;
+    void rollbackWeightCheckpoint(const WeightCheckpoint& checkpoint);
+    void setWeightTied(bool tied);
+    bool hasNextTiedBinding() const;
+    bool finishStaticWeightCopy(id<MTLCommandBuffer> buffer) const;
+    const OffloadWeights::QuantLayout* weightLayout() const;
+    bool recordWeightLayout(const Op* op, uint32_t ic, uint32_t bits, uint32_t alpha, bool asymmetric);
+    void failStaticWeights(ErrorCode code, const char* stage) const;
+#endif
     virtual bool onSelectDynamicAllocator(int index, int maxIndex) override;
     id<MTLBuffer> getHostBuffer(size_t size) const;
     // queued host->device upload staging ring (see onCopyBuffer h2d path)
@@ -306,6 +373,7 @@ public:
     const MetalRuntime* runtime() const {
         return mRuntime;
     }
+    bool isCachedStaticBuffer(const Tensor* tensor) const;
     
     virtual Backend::MemObj* onAcquire(const Tensor *Tensor, StorageType storageType) override;
     bool onCanShareBuffer(const Tensor* source, const Tensor* view) const override;
@@ -314,7 +382,7 @@ public:
 
     virtual Execution *onCreate(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs,
                                 const MNN::Op *op) override;
-    
+
     virtual void onResizeBegin() override;
     virtual ErrorCode onResizeEnd() override;
     virtual void onExecuteBegin() const override;
@@ -339,7 +407,10 @@ public:
                               id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> shape) const;
 
     void flushEncoder() const;
-    id<MTLComputeCommandEncoder> encoder_for_net() const;    
+    id<MTLComputeCommandEncoder> encoder_for_net() const;
+#ifdef MNN_EXPERT_STREAMING
+    id<MTLComputeCommandEncoder> encoder_concurrent_net() const;
+#endif
     
     BufferAllocator* getBufferPool() const;
     EagerBufferAllocator *getStaticBufferPool() const {
@@ -378,12 +449,21 @@ public:
     bool isIphone(){
         return mIsIphone;
     }
-    
+
     void commit() const;
     void commit_net() const;
     void wait(int traceSite = -1) const;
     // wait only for this backend's own in-flight command buffer (see member note)
     void waitOwnInflight() const;
+#ifdef MNN_EXPERT_STREAMING
+    // Append route readback only to an open producer, without creating a new command.
+    id<MTLCommandBuffer> pendingCommand() const { return _commandBuffer; }
+    // Commits everything encoded on the net so far and hands back that exact command buffer. wait() only
+    // joins the runtime's latest commit, which another session of the device may have replaced meanwhile.
+    bool commitEncoded(__strong id<MTLCommandBuffer>& command, bool decodeHandoff = false) const;
+    // Joins one command buffer this backend committed; false when it ended with an error.
+    bool waitCommandBuffer(id<MTLCommandBuffer> buffer) const;
+#endif
     id<MTLCommandQueue> queue() const {
         return _commandQueue;
     }
@@ -404,14 +484,81 @@ public:
     }
     // Export-time FusedLinear ops finalize their Decode plans after the
     // allocator's compute(), when the planned buffer ranges are known.
+#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
+    struct RopeKey;
+#endif
     class FusedProjFusionHost {
     public:
         virtual ~FusedProjFusionHost() = default;
         virtual void setupFusion() = 0;
+#if defined(MNN_LOW_MEMORY) && defined(MNN_SUPPORT_TRANSFORMER_FUSE)
+        virtual void tryValueCache(const Tensor*, const std::shared_ptr<RopeKey>&) {}
+#endif
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+        virtual bool tryFp8Output(const Tensor*, int, int) { return false; }
+#endif
     };
     void registerFusedProj(FusedProjFusionHost* host) {
         mFusedProjs.push_back(host);
     }
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+    bool tryFp8ProjectionInput(const Tensor* input, int area, int channels) {
+        return !mFusedProjs.empty() && mFusedProjs.back()->tryFp8Output(input, area, channels);
+    }
+#endif
+#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
+    // After resize only the matching Attention owns the link. RoPE never retains a cache tensor.
+    struct RopeKey {
+        const Tensor* query;
+        const Tensor* key;
+        const Tensor* queryInput;
+        const Tensor* keyInput;
+        AttentionBufExecution* consumer = nullptr;
+        bool rowInputs = false;
+    };
+    std::weak_ptr<RopeKey> offerRopeKey(const Tensor* query, const Tensor* key,
+                                        const Tensor* queryInput, const Tensor* keyInput) {
+        mRopeKey = std::make_shared<RopeKey>();
+        mRopeKey->queryInput = queryInput;
+        mRopeKey->keyInput = keyInput;
+        mRopeKey->query = query;
+        mRopeKey->key = key;
+        return mRopeKey;
+    }
+    std::shared_ptr<RopeKey> takeRopeKey(const Tensor* query, const Tensor* key, const Tensor* value,
+                                         AttentionBufExecution* consumer) {
+        if (!mRopeKey || mRopeKey->query != query || mRopeKey->key != key) {
+            return nullptr;
+        }
+        mRopeKey->consumer = consumer;
+#ifdef MNN_LOW_MEMORY
+        if (value && !mFusedProjs.empty()) {
+            mFusedProjs.back()->tryValueCache(value, mRopeKey);
+        }
+#endif
+        return std::move(mRopeKey);
+    }
+#endif
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR) && defined(MNN_LOW_MEMORY) && defined(MNN_SUPPORT_TRANSFORMER_FUSE)
+    // Only the matching projection keeps the offer alive after resize.
+    struct Fp8AttentionOutput {
+        const Tensor* tensor = nullptr;
+        bool claimed = false;
+        bool packed = false;
+    };
+    std::weak_ptr<Fp8AttentionOutput> offerFp8AttentionOutput(const Tensor* output) {
+        mAttentionOutput = std::make_shared<Fp8AttentionOutput>();
+        mAttentionOutput->tensor = output;
+        return mAttentionOutput;
+    }
+    std::shared_ptr<Fp8AttentionOutput> takeFp8AttentionOutput(const Tensor* input) {
+        if (mAttentionOutput && mAttentionOutput->tensor == input) {
+            mAttentionOutput->claimed = true;
+            return std::move(mAttentionOutput);
+        }
+        return nullptr;
+    }
+#endif
     // True when two tensors share backing memory. Not static because the span
     // depends on the backend's fp16 mode; under-reporting misses aliases.
     bool tensorsOverlap(const Tensor* a, const Tensor* b) const;
@@ -440,8 +587,20 @@ public:
     void clearConv1x1Map() {
         mFusedProjs.clear();
         mLinearAttnFolds.clear();
+#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
+        mRopeKey.reset();
+#endif
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR) && defined(MNN_LOW_MEMORY) && defined(MNN_SUPPORT_TRANSFORMER_FUSE)
+        mAttentionOutput.reset();
+#endif
     }
 private:
+#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
+    std::shared_ptr<RopeKey> mRopeKey;
+#endif
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR) && defined(MNN_LOW_MEMORY) && defined(MNN_SUPPORT_TRANSFORMER_FUSE)
+    std::shared_ptr<Fp8AttentionOutput> mAttentionOutput;
+#endif
     BackendConfig::MemoryMode mMemoryMode;
     // Export-time fused projections, in resize order
     std::vector<FusedProjFusionHost*> mFusedProjs;
@@ -455,6 +614,9 @@ private:
     // Last command buffer committed by THIS backend; onResizeBegin waits on
     // it before resetting the allocator.
     mutable id<MTLCommandBuffer> mLastOwnCommandBuffer = nil;
+#ifdef MNN_EXPERT_STREAMING
+    mutable bool mDroppedCommand = false;
+#endif
     mutable std::queue<id<MTLBuffer>> mHoldBuffers;
 
     id<MTLCommandQueue> _commandQueue;
@@ -465,6 +627,12 @@ private:
     mutable unsigned int mQosPrevClass = 0;
     mutable int mQosPrevRelPri = 0;
 
+#ifdef MNN_EXPERT_STREAMING
+    void flushPendingExpert(bool endOfRun = false) const;
+    friend struct MetalWeightStreamingResource;
+    // Non-owning, bound only while loading this op, including its nested creators and final clone.
+    struct MetalWeightStreamingResource* mRearranging = nullptr;
+#endif
     const MetalRuntime* mRuntime;
     mutable NSUInteger mEncoderCount = 0;
 
@@ -495,6 +663,10 @@ private:
     bool mIsIphone = false;
     BufferAllocator* mCurrentAllocator = nullptr;
     std::shared_ptr<BufferAllocator> mExecutionBufferPool;
+#ifdef MNN_EXPERT_STREAMING
+    std::unique_ptr<struct MetalRoutePrefetchHub> mRoutePrefetchHub;
+    std::unique_ptr<class MetalExpertExecutor> mExpertExecutor;
+#endif
 #if MNN_METAL_OP_PROFILE
     mutable std::string mCurProfileName;
     // MTLCounterSampleBuffer-based per-encoder GPU timing; falls back to
@@ -535,6 +707,35 @@ public:
         MetalBackend::addCreator(type, test);
     }
 };
+
+#ifdef MNN_EXPERT_STREAMING
+class MetalExpertWeightCache;
+struct MetalWeightStreamingResource final : WeightStreamingResource, StaticWeightMapping {
+    explicit MetalWeightStreamingResource(WeightStreamingPolicy& ownerPolicy)
+        : WeightStreamingResource(MNN_FORWARD_METAL), policy(ownerPolicy) {}
+    // The owning policy outlives this resource, including during rearrangement on cloned backends.
+    WeightStreamingPolicy& policy;
+    ErrorCode prepare(Backend& backend, const std::vector<const Op*>& banks, const std::string& source) override;
+    StaticWeightMapping* staticMapping() override { return this; }
+    void begin(Backend& backend) override;
+    void end(Backend& backend, bool keep) override;
+    ErrorCode finish(Backend& backend, const OffloadWeights& weights) override;
+
+    std::shared_ptr<MetalExpertWeightCache> cache;
+    // Validate repeated bank registrations across static pipelines during loading only.
+    std::map<const PackedBank*, std::vector<int64_t>> bankSegments;
+    std::unique_ptr<BufferAllocator> allocator;
+    std::vector<std::shared_ptr<MetalRuntimeAllocator::MetalBufferAlloc>> blocks;
+
+    // Each writer/reader traverses the same static pipelines serially. Owner IDs are part of the file format.
+    uint32_t owner = 0, slot = 0, layoutSlot = 0;
+    bool tied = false;
+    MetalBackend::WeightCheckpoint start {};
+    std::vector<std::pair<MemChunk, size_t>> pending;
+    std::set<const OffloadWeights::StaticBinding*> bindingsUsed;
+    std::set<const OffloadWeights::QuantLayout*> layoutsUsed;
+};
+#endif
 
 } // namespace MNN
 

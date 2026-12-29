@@ -21,22 +21,27 @@ typedef void (*DequantFunction)(const uint8_t*, float*, float, float, int);
 
 class DiskEmbedding {
 public:
-    explicit DiskEmbedding(const std::shared_ptr<LlmConfig>& config, std::string fileName = "", int hiddenSize = 0, std::vector<int64_t> quant_info = {});
+    explicit DiskEmbedding(const std::shared_ptr<LlmConfig>& config, std::string fileName = "", int hiddenSize = 0, std::vector<int64_t> quant_info = {}, const std::string& tiedLocator = {});
     ~DiskEmbedding() {}
-    bool valid() const { return mSource.valid() && (mSource.data || (mFile && mFile->valid())); }
-    void embedding(const std::vector<int>& input_ids, float* ptr);
+    bool valid() const { return mWeight && mSource.valid() && (mSource.data || (mFile && mFile->valid())); }
+    bool embedding(const std::vector<int>& input_ids, float* ptr);
 
 private:
-    void seek_read(uint8_t* dst, size_t size, size_t offset);
+    bool seek_read(uint8_t* dst, size_t size, size_t offset);
     std::unique_ptr<uint8_t[]> mAlpha  = nullptr;
     std::unique_ptr<uint8_t[]> mWeight = nullptr;
     std::unique_ptr<FileLoader> mFile;
     LlmResources::Resource mSource;
     DequantFunction mDequantFunc;
-    size_t mHiddenSize, mTokenSize;
+    size_t mHiddenSize = 0, mTokenSize = 0;
+    size_t mQuantRows = 0;
+    size_t mAlphaTokenBytes = 0;
     float mOffset = 0.0f;
     bool mAsymc = true;
+    bool mHasQuantAlpha = false;
+    bool mAlphaIsFp16 = false;
     int64_t mWeightOffset = 0;
+    int64_t mAlphaOffset = 0;
     int64_t mBlockNum = 0, mQuantBlock = 0, mQuantBit = 0;
 };
 

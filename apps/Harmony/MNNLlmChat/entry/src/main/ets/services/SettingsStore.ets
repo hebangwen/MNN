@@ -22,6 +22,7 @@ export const APP_VIDEO_FRAMES_KEY: string = 'app_video_frames';
 export const APP_VIDEO_FRAME_SIZE_KEY: string = 'app_video_frame_size';
 export const APP_DEFAULT_PROVIDER_KEY: string = 'app_default_provider';
 export const APP_LIVE_AUDIO_KEY: string = 'app_live_audio';
+const PROMPT_CACHE_MIGRATED_KEY: string = 'prompt_cache_default_migrated';
 
 interface RuntimeSettingsDocument {
   backend_type?: string;
@@ -161,7 +162,14 @@ export class SettingsStore {
       return new ModelRuntimeSettings();
     }
     try {
-      return this.hydrateSettings(JSON.parse(value) as RuntimeSettingsDocument);
+      const settings = this.hydrateSettings(JSON.parse(value) as RuntimeSettingsDocument);
+      // One-time migration: prompt cache used to default off, which made every turn
+      // re-prefill the whole history; enable it once for existing installs.
+      if (!(await this.getBoolean(PROMPT_CACHE_MIGRATED_KEY, false))) {
+        settings.promptCache = true;
+        await this.putBoolean(PROMPT_CACHE_MIGRATED_KEY, true);
+      }
+      return settings;
     } catch (error) {
       return new ModelRuntimeSettings();
     }
@@ -245,8 +253,7 @@ export class SettingsStore {
 
   private hydrateSettings(document: RuntimeSettingsDocument): ModelRuntimeSettings {
     const settings = new ModelRuntimeSettings();
-    settings.backendType = document.backend_type === RuntimeBackendType.OPENCL ? RuntimeBackendType.OPENCL :
-      RuntimeBackendType.CPU;
+    settings.backendType = this.parseBackendType(document.backend_type);
     settings.threadNum = this.clamp(document.thread_num, 1, 16, settings.threadNum);
     settings.precision = this.parsePrecision(document.precision);
     settings.memory = this.parseMemory(document.memory);
@@ -308,6 +315,16 @@ export class SettingsStore {
       diffusion_memory_mode: this.clamp(settings.diffusionMemoryMode, 0, 2, 2)
     };
     return document;
+  }
+
+  private parseBackendType(value?: string): RuntimeBackendType {
+    if (value === RuntimeBackendType.OPENCL) {
+      return RuntimeBackendType.OPENCL;
+    }
+    if (value === RuntimeBackendType.CANN) {
+      return RuntimeBackendType.CANN;
+    }
+    return RuntimeBackendType.CPU;
   }
 
   private parsePrecision(value?: string): RuntimePrecision {

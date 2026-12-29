@@ -6,13 +6,18 @@
 //  Copyright © 2018, Alibaba Group Holding Limited
 //
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
+#include "core/StatePolicies.hpp"
 #include <MNN/expr/Expr.hpp>
 #include <MNN/expr/ExprCreator.hpp>
 #include <MNN/expr/Module.hpp>
 #include "core/OpCommonUtils.hpp"
 #include "core/MNNFileUtils.h"
 #include "core/AttentionCommon.hpp"
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+#include "MetalFp8Reference.hpp"
+#endif
 #include "MNNTestSuite.h"
+#include "RuntimeAttr.hpp"
 #include "TestUtils.h"
 #include <stdlib.h>
 #include <vector>
@@ -20,12 +25,16 @@
 #include <MNN/AutoTime.hpp>
 #ifndef _WIN32
 #include <dirent.h>
+#ifdef MNN_BUILD_FOR_IOS
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 #include <sys/resource.h>
 #include <signal.h>
 #endif
 
 using namespace MNN::Express;
-using MNN::KVMeta;
+using MNN::SequenceStatePolicy;
 
 int NumHead = 16;
 int KvNumHead = 2;
@@ -38,10 +47,17 @@ const float diff_percent_threshold = 0.1;
 const float kMaskNegative = -30000.0f;
 const int pastLength = 101;
 
-static KVMeta gMeta;
+static const std::shared_ptr<MNN::ModuleContext>& attentionContext() {
+    static auto plan = MNN::makeSequenceContext();
+    return plan;
+}
+static MNN::SequenceStatePolicy& attentionSequence() {
+    return *attentionContext()->get<MNN::SequenceStatePolicy>();
+}
+
 static std::shared_ptr<Module> _makeAttentionModule(int attentionMode = 8, bool outputC4 = false,
                                                     bool forceOpenCLBuffer = false, int numThread = -1,
-                                                    KVMeta* meta = &gMeta,
+                                                    const std::shared_ptr<MNN::ModuleContext>& context = attentionContext(),
                                                     const std::string& prefixCacheDir = std::string()) {
     auto Q = _Input();
     auto K = _Input();
@@ -70,12 +86,11 @@ static std::shared_ptr<Module> _makeAttentionModule(int attentionMode = 8, bool 
                            ? MNN_GPU_MEMORY_BUFFER | MNN_GPU_TUNING_NONE
                            : numThread;
     std::shared_ptr<Executor::RuntimeManager> rtmgr(Executor::RuntimeManager::createRuntimeManager(config));
-    rtmgr->setHintPtr(MNN::Interpreter::KVCACHE_INFO, meta);
     rtmgr->setHint(MNN::Interpreter::ATTENTION_OPTION, attentionMode);
     if (!prefixCacheDir.empty()) {
         rtmgr->setExternalPath(prefixCacheDir, MNN::Interpreter::EXTERNAL_PATH_PREFIXCACHE_DIR);
     }
-    std::shared_ptr<Module> m(Module::load({}, {}, (uint8_t*)buffer.data(), buffer.size(), rtmgr));
+    std::shared_ptr<Module> m(rtmgr->getInside()->loadModule({}, {}, {(uint8_t*)buffer.data(), buffer.size()}, rtmgr, nullptr, context));
     return m;
 }
 
@@ -437,8 +452,8 @@ public:
         if (genDecodeInput) {
             std::vector<std::vector<int>> vecmask;
             vecmask.resize(1);
-            vecmask[0].resize(gMeta.previous + 1);
-            for (int i = 0; i < gMeta.previous + 1; ++i) {
+            vecmask[0].resize(attentionSequence().currentLength + 1);
+            for (int i = 0; i < attentionSequence().currentLength + 1; ++i) {
                 vecmask[0][i] = 1;
             }
             Mask1 = vector_to_var(vecmask);
@@ -497,19 +512,27 @@ public:
         // unit test 1
         {
             std::shared_ptr<NaiveAttention> naiveAttention(new NaiveAttention);
-            std::shared_ptr<MNN::OpT> attention(new MNN::OpT);
-            attention->type = MNN::OpType_Attention;
-            attention->main.type = MNN::OpParameter_AttentionParam;
-            attention->main.value = new MNN::AttentionParamT;
-            attention->main.AsAttentionParam()->kv_cache = true;
+            // A shared reader without its writer must fail at load, before forward or clone.
+            if (MNNTestSuite::get()->pStaus.forwardType == MNN_FORWARD_CPU) {
+                MNN::OpT attention;
+                attention.type = MNN::OpType_Attention;
+                attention.main.type = MNN::OpParameter_AttentionParam;
+                attention.main.value = new MNN::AttentionParamT;
+                attention.main.AsAttentionParam()->kv_cache = true;
+                attention.main.AsAttentionParam()->kv_shared_layer_index = 7;
+                auto reader = Variable::create(Expr::create(&attention, {_Input(), _Input(), _Input(), _Input()}));
+                auto buffer = Variable::save({reader});
+                std::shared_ptr<Module> invalid(Module::load({}, {}, reinterpret_cast<const uint8_t*>(buffer.data()), buffer.size()));
+                MNNTEST_ASSERT(!invalid);
+            }
             int seq_len = 10;
             generateInput(seq_len, precision);
             generateMask(seq_len, seq_len);
             expected_result = naiveAttention->onExecute(query, key, value, mask, seq_len);
             auto attn = _makeAttentionModule();
-            gMeta.add = seq_len;
+            attentionSequence().setAppend(seq_len);
             Output = attn->onForward({Query, Key, Value, Mask})[0];
-            gMeta.sync();
+            attentionSequence().sync();
             KVCache kvCache;
             bool pass = compareResult(seq_len);
             if (!pass) {
@@ -529,9 +552,9 @@ public:
             }
             // naiveAttention with history is error, use expr to test
             Output = _computeAttentionExpr(Query, Key, Value, MaskExpr, kvCache);
-            gMeta.add = seq_len;
+            attentionSequence().setAppend(seq_len);
             auto output2 = attn->onForward({Query, Key, Value, Mask})[0];
-            gMeta.sync();
+            attentionSequence().sync();
             auto diff = _ReduceMax(output2 - Output)->readMap<float>()[0];
             if (diff >= _opExprDiffThreshold(precision)) {
                 FUNC_PRINT_ALL(diff, f);
@@ -600,10 +623,10 @@ public:
                 generateMask(seq_len, seq_len);
                 expected_result = naiveAttention->onExecute(query, key, value, mask, seq_len);
                 auto attn = _makeAttentionModule();
-                gMeta.previous = 0;
-                gMeta.add = seq_len;
+                attentionSequence().currentLength = 0;
+                attentionSequence().setAppend(seq_len);
                 Output = attn->onForward({Query, Key, Value, Mask})[0];
-                gMeta.sync();
+                attentionSequence().sync();
                 if (!compareResult(seq_len)) {
                     printf("Error: long causal prefill (seq_len=%d) unit test failed!\n", seq_len);
                     return false;
@@ -625,10 +648,10 @@ public:
                 auto maskPlane = vector_to_var(mask);
                 maskPlane = (_Scalar<float>(1.0) - _Cast<float>(maskPlane)) * _Scalar<float>(kMaskNegative);
                 auto attn = _makeAttentionModule();
-                gMeta.previous = 0;
-                gMeta.add = seq_len;
+                attentionSequence().currentLength = 0;
+                attentionSequence().setAppend(seq_len);
                 Output = attn->onForward({Query, Key, Value, maskPlane})[0];
-                gMeta.sync();
+                attentionSequence().sync();
                 if (!compareResult(seq_len)) {
                     printf("Error: materialized mask (seq_len=%d) unit test failed!\n", seq_len);
                     return false;
@@ -646,10 +669,10 @@ public:
                 generateChunkMask(seq_len, seq_len, 16);
                 expected_result = naiveAttention->onExecute(query, key, value, mask, seq_len);
                 auto attn = _makeAttentionModule();
-                gMeta.previous = 0;
-                gMeta.add = seq_len;
+                attentionSequence().currentLength = 0;
+                attentionSequence().setAppend(seq_len);
                 Output = attn->onForward({Query, Key, Value, Mask})[0];
-                gMeta.sync();
+                attentionSequence().sync();
                 if (!compareResult(seq_len)) {
                     printf("Error: non-causal materialized mask (seq_len=%d) unit test failed!\n", seq_len);
                     return false;
@@ -672,10 +695,11 @@ public:
             NaiveAttention naiveAttention;
             expected_result = naiveAttention.onExecute(query, key, value, mask, seqLen);
             auto attn = _makeAttentionModule();
-            gMeta.previous = 0;
-            gMeta.add = seqLen;
+            attentionSequence().currentLength = 0;
+            attentionSequence().setActions({});
+            attentionSequence().setAppend(seqLen);
             Output = attn->onForward({Query, Key, Value, maskPlane})[0];
-            gMeta.sync();
+            attentionSequence().sync();
             if (!compareResult(seqLen)) {
                 printf("Error: sliding-window mask unit test failed!\n");
                 return false;
@@ -689,14 +713,14 @@ public:
             const int chunk = 64;
             std::shared_ptr<NaiveAttention> naiveAttention(new NaiveAttention);
             auto attn = _makeAttentionModule();
-            gMeta.previous = 0;
+            attentionSequence().currentLength = 0;
             for (int step = 0; step < 2; ++step) {
                 generateInput(chunk, precision);
                 generateChunkMask(chunk, chunk * (step + 1), 16);
                 expected_result = naiveAttention->onExecute(query, key, value, mask, chunk);
-                gMeta.add = chunk;
+                attentionSequence().setAppend(chunk);
                 Output = attn->onForward({Query, Key, Value, Mask})[0];
-                gMeta.sync();
+                attentionSequence().sync();
                 if (!compareResult(chunk)) {
                     printf("Error: chunked prefill (step=%d) unit test failed!\n", step);
                     return false;
@@ -718,10 +742,10 @@ public:
                     expected_result = naiveAttention->onExecute(query, key, value, mask, seq_len);
                     auto maskPlane = vector_to_var(mask);
                     auto attn = _makeAttentionModule();
-                    gMeta.previous = 0;
-                    gMeta.add = seq_len;
+                    attentionSequence().currentLength = 0;
+                    attentionSequence().setAppend(seq_len);
                     Output = attn->onForward({Query, Key, Value, maskPlane})[0];
-                    gMeta.sync();
+                    attentionSequence().sync();
                     if (!compareResult(seq_len)) {
                         printf("Error: integer mask (seq_len=%d) unit test failed!\n", seq_len);
                         return false;
@@ -751,10 +775,10 @@ public:
                     auto maskPlane = vector_to_var(shortMask);
                     maskPlane = (_Scalar<float>(1.0) - _Cast<float>(maskPlane)) * _Scalar<float>(kMaskNegative);
                     auto attn = _makeAttentionModule();
-                    gMeta.previous = 0;
-                    gMeta.add = seq_len;
+                    attentionSequence().currentLength = 0;
+                    attentionSequence().setAppend(seq_len);
                     Output = attn->onForward({Query, Key, Value, maskPlane})[0];
-                    gMeta.sync();
+                    attentionSequence().sync();
                     if (!compareResult(seq_len)) {
                         printf("Error: short mask plane (seq_len=%d maskQlen=%d) unit test failed!\n", seq_len,
                                maskQlen);
@@ -857,12 +881,13 @@ public:
         const bool isMetal = forwardType == MNN_FORWARD_METAL;
         const int chunk = isMetal ? 128 : 8;
         AttentionPrefixCacheFiles files("attention_chunked_write");
-        KVMeta meta;
-        meta.file_name = files.name;
-        meta.file_flag = KVMeta::PendingWrite;
-        meta.layer_nums = 1;
-        meta.prefix_session_id = 1;
-        auto module = _makeAttentionModule(8, false, true, 1, &meta, kAttentionPrefixCacheDir);
+        auto meta = MNN::makeSequenceContext();
+        auto& sequence = *meta->get<MNN::SequenceStatePolicy>();
+        sequence.prefixFileName = files.name;
+        sequence.prefixAction = SequenceStatePolicy::PrefixAction::Save;
+        sequence.layerCount = 1;
+        sequence.prefixSessionId = 1;
+        auto module = _makeAttentionModule(8, false, true, 1, meta, kAttentionPrefixCacheDir);
         if (!module) {
             return false;
         }
@@ -872,12 +897,12 @@ public:
             srand(2024 + step);
             generateInput(chunk, precision);
             generateMask(chunk, chunk);
-            meta.add = chunk;
+            sequence.setAppend(chunk);
             std::vector<float> output;
             if (!readAttentionOutput(module, {Query, Key, Value, Mask}, output)) {
                 return false;
             }
-            meta.sync();
+            sequence.sync();
             if (step == 0) {
                 firstKeyBytes = files.size(".k");
                 firstValueBytes = files.size(".v");
@@ -904,26 +929,31 @@ class AttentionCapacityTest : public AttentionTest {
 public:
     bool run(int precision) override {
         OpenCLBufferScope clBufferScope;
-        KVMeta baselineMeta;
-        KVMeta plannedMeta;
-        auto baseline = _makeAttentionModule(8, false, false, -1, &baselineMeta);
-        auto planned = _makeAttentionModule(8, false, false, -1, &plannedMeta);
+        auto baselineMeta = MNN::makeSequenceContext();
+        auto& baselineSequence = *baselineMeta->get<MNN::SequenceStatePolicy>();
+        auto plannedMeta = MNN::makeSequenceContext();
+        auto& plannedSequence = *plannedMeta->get<MNN::SequenceStatePolicy>();
+        auto baseline = _makeAttentionModule(8, false, false, -1, baselineMeta);
+        auto planned = _makeAttentionModule(8, false, false, -1, plannedMeta);
         if (!baseline || !planned) {
             return false;
         }
         std::shared_ptr<Module> baselineDecode;
         std::shared_ptr<Module> plannedDecode;
         for (size_t capacity : {512, 8192, 128}) {
-            baselineMeta.remove = baselineMeta.previous;
-            plannedMeta.remove = plannedMeta.previous;
-            plannedMeta.capacity = capacity;
+            baselineSequence.erase(0, baselineSequence.currentLength);
+            plannedSequence.erase(0, plannedSequence.currentLength);
+            plannedSequence.capacity = capacity;
             for (int seqLen : {64, 64, 1, 1, 1, 1, 1, 1, 129, 1, 1, 1, 1, 1, 1}) {
                 generateInput(seqLen, precision);
                 generateMask(seqLen, seqLen);
-                baselineMeta.add = seqLen;
-                plannedMeta.add = seqLen;
+                baselineSequence.setAppend(seqLen);
+                plannedSequence.setAppend(seqLen);
                 std::vector<float> expected;
                 std::vector<float> actual;
+                MNN::StepScope scope;
+                MNNTEST_ASSERT(plannedSequence.prepare(scope) == MNN::SequenceStateError::None);
+                MNNTEST_ASSERT(scope.beginExecution());
                 auto baselineModule = seqLen == 1 ? baselineDecode : baseline;
                 auto plannedModule = seqLen == 1 ? plannedDecode : planned;
                 if (!readAttentionOutput(baselineModule, {Query, Key, Value, Mask}, expected) ||
@@ -938,8 +968,9 @@ public:
                         return false;
                     }
                 }
-                baselineMeta.sync();
-                plannedMeta.sync();
+                baselineSequence.sync();
+                MNNTEST_ASSERT(scope.commit());
+                MNNTEST_ASSERT(plannedMeta->sessions.size() == 1 && !plannedMeta->sessions.front().expired());
                 for (float value : actual) {
                     if (!std::isfinite(value)) {
                         return false;
@@ -950,9 +981,12 @@ public:
                     return false;
                 }
             }
-            plannedMeta.capacity = plannedMeta.previous + 4096;
-            baselineMeta.add = 64;
-            plannedMeta.add = 64;
+            // Drop the allocating Session while its clones still need the same KV buffers.
+            planned.reset(Module::clone(plannedDecode.get()));
+            MNNTEST_ASSERT(planned && plannedMeta->sessions.size() == 1 && !plannedMeta->sessions.front().expired());
+            plannedSequence.capacity = plannedSequence.currentLength + 4096;
+            baselineSequence.setAppend(64);
+            plannedSequence.setAppend(64);
             generateInput(64, precision);
             generateMask(64, 64);
             std::vector<float> expected;
@@ -963,14 +997,17 @@ public:
                                          "attention_capacity_append")) {
                 return false;
             }
-            baselineMeta.sync();
-            plannedMeta.sync();
-            int reserve[] = {5, 17};
-            baselineMeta.remove = plannedMeta.remove = 128;
-            baselineMeta.reserve = plannedMeta.reserve = reserve;
-            baselineMeta.n_reserve = plannedMeta.n_reserve = 1;
-            baselineMeta.add = plannedMeta.add = 32;
-            plannedMeta.capacity = plannedMeta.previous + 8192;
+            baselineSequence.sync();
+            plannedSequence.sync();
+            for (const auto& meta : {baselineMeta, plannedMeta}) {
+                auto& sequence = *meta->get<MNN::SequenceStatePolicy>();
+                const int start = sequence.currentLength - 128;
+                sequence.erase(start, 5);
+                sequence.erase(start + 22, 106);
+            }
+            baselineSequence.setAppend(32);
+            plannedSequence.setAppend(32);
+            plannedSequence.capacity = plannedSequence.currentLength + 8192;
             generateInput(32, precision);
             generateMask(32, 32);
             if (!readAttentionOutput(baseline, {Query, Key, Value, Mask}, expected) ||
@@ -979,17 +1016,19 @@ public:
                                          "attention_capacity_reserve")) {
                 return false;
             }
-            baselineMeta.sync();
-            plannedMeta.sync();
+            baselineSequence.sync();
+            plannedSequence.sync();
         }
         // Stable input bindings let decode replay arm on Metal. Compare a planned
         // capacity against the organic baseline on the same backend path so fp16
         // rounding cancels; a reserve compaction run twice on replay fallback would
         // make the planned module diverge.
-        KVMeta baseMeta;
-        KVMeta planMeta;
-        auto baseMod = _makeAttentionModule(8, false, false, -1, &baseMeta);
-        auto planMod = _makeAttentionModule(8, false, false, -1, &planMeta);
+        auto baseMeta = MNN::makeSequenceContext();
+        auto& baseSequence = *baseMeta->get<MNN::SequenceStatePolicy>();
+        auto planMeta = MNN::makeSequenceContext();
+        auto& planSequence = *planMeta->get<MNN::SequenceStatePolicy>();
+        auto baseMod = _makeAttentionModule(8, false, false, -1, baseMeta);
+        auto planMod = _makeAttentionModule(8, false, false, -1, planMeta);
         if (!baseMod || !planMod) {
             return false;
         }
@@ -1003,38 +1042,42 @@ public:
                 values[token * KvNumHead * HeadDim + i] = token;
             }
         }
-        baseMeta.add = planMeta.add = 200;
+        baseSequence.setAppend(200);
+        planSequence.setAppend(200);
         std::vector<float> expected;
         std::vector<float> actual;
         if (!readAttentionOutput(baseMod, {Query, Key, Value, Mask}, expected) ||
             !readAttentionOutput(planMod, {Query, Key, Value, Mask}, actual)) {
             return false;
         }
-        baseMeta.sync();
-        planMeta.sync();
+        baseSequence.sync();
+        planSequence.sync();
         generateInput(1, precision);
         generateMask(1, 1);
         ::memset(Query->writeMap<float>(), 0, Query->getInfo()->size * sizeof(float));
         ::memset(Key->writeMap<float>(), 0, Key->getInfo()->size * sizeof(float));
-        int reserve[] = {5, 17};
         for (int step = 0; step < 17; ++step) {
             if (step == 8) {
-                baseMeta.remove = planMeta.remove = 40;
-                baseMeta.reserve = planMeta.reserve = reserve;
-                baseMeta.n_reserve = planMeta.n_reserve = 1;
-                planMeta.capacity = 4096;
+                for (const auto& meta : {baseMeta, planMeta}) {
+                    auto& sequence = *meta->get<MNN::SequenceStatePolicy>();
+                    const int start = sequence.currentLength - 40;
+                    sequence.erase(start, 5);
+                    sequence.erase(start + 22, 18);
+                }
+                planSequence.capacity = 4096;
             }
             values = Value->writeMap<float>();
             for (int i = 0; i < KvNumHead * HeadDim; ++i) {
                 values[i] = 200 + step;
             }
-            baseMeta.add = planMeta.add = 1;
+            baseSequence.setAppend(1);
+            planSequence.setAppend(1);
             if (!readAttentionOutput(baseMod, {Query, Key, Value, Mask}, expected) ||
                 !readAttentionOutput(planMod, {Query, Key, Value, Mask}, actual)) {
                 return false;
             }
-            baseMeta.sync();
-            planMeta.sync();
+            baseSequence.sync();
+            planSequence.sync();
             for (float value : actual) {
                 if (!std::isfinite(value)) {
                     return false;
@@ -1076,22 +1119,24 @@ public:
         VARPS inputs{Query, Key, Value, Mask};
         std::vector<float> expected;
         {
-            KVMeta baselineMeta;
-            baselineMeta.add = seqLen;
-            auto baseline = _makeAttentionModule(8, false, true, 1, &baselineMeta);
+            auto baselineMeta = MNN::makeSequenceContext();
+            auto& baselineSequence = *baselineMeta->get<MNN::SequenceStatePolicy>();
+            baselineSequence.setAppend(seqLen);
+            auto baseline = _makeAttentionModule(8, false, true, 1, baselineMeta);
             if (!baseline || !readAttentionOutput(baseline, inputs, expected)) {
                 return false;
             }
         }
 
-        KVMeta meta;
-        meta.add = seqLen;
-        meta.file_name = files.name;
-        meta.file_flag = KVMeta::PendingRead;
-        meta.seqlen_in_disk = diskLen;
-        meta.layer_nums = 1;
-        meta.prefix_session_id = 1;
-        auto module = _makeAttentionModule(8, false, true, 1, &meta, kAttentionPrefixCacheDir);
+        auto meta = MNN::makeSequenceContext();
+        auto& sequence = *meta->get<MNN::SequenceStatePolicy>();
+        sequence.setAppend(seqLen);
+        sequence.prefixFileName = files.name;
+        sequence.prefixAction = SequenceStatePolicy::PrefixAction::Load;
+        sequence.prefixLength = diskLen;
+        sequence.layerCount = 1;
+        sequence.prefixSessionId = 1;
+        auto module = _makeAttentionModule(8, false, true, 1, meta, kAttentionPrefixCacheDir);
         std::vector<float> actual;
         if (!module || !readAttentionOutput(module, inputs, actual)) {
             return false;
@@ -1129,40 +1174,42 @@ public:
 
         std::vector<float> expected;
         {
-            KVMeta baselineMeta;
-            auto baseline = _makeAttentionModule(8, false, true, 1, &baselineMeta);
+            auto baselineMeta = MNN::makeSequenceContext();
+            auto& baselineSequence = *baselineMeta->get<MNN::SequenceStatePolicy>();
+            auto baseline = _makeAttentionModule(8, false, true, 1, baselineMeta);
             std::vector<float> ignored;
-            baselineMeta.add = seqLen;
+            baselineSequence.setAppend(seqLen);
             if (!baseline || !readAttentionOutput(baseline, prefixInputs, ignored)) {
                 return false;
             }
-            baselineMeta.sync();
-            baselineMeta.add = seqLen;
+            baselineSequence.sync();
+            baselineSequence.setAppend(seqLen);
             if (!readAttentionOutput(baseline, suffixInputs, expected)) {
                 return false;
             }
         }
 
-        KVMeta meta;
-        meta.add = seqLen;
-        meta.file_name = files.name;
-        meta.file_flag = KVMeta::PendingWrite;
-        meta.layer_nums = 1;
-        meta.prefix_session_id = 1;
-        auto module = _makeAttentionModule(8, false, true, 1, &meta, kAttentionPrefixCacheDir);
+        auto meta = MNN::makeSequenceContext();
+        auto& sequence = *meta->get<MNN::SequenceStatePolicy>();
+        sequence.setAppend(seqLen);
+        sequence.prefixFileName = files.name;
+        sequence.prefixAction = SequenceStatePolicy::PrefixAction::Save;
+        sequence.layerCount = 1;
+        sequence.prefixSessionId = 1;
+        auto module = _makeAttentionModule(8, false, true, 1, meta, kAttentionPrefixCacheDir);
         std::vector<float> ignored;
         if (!module || !readAttentionOutput(module, prefixInputs, ignored)) {
             return false;
         }
-        meta.sync();
+        sequence.sync();
 
-        meta.previous = 0;
-        meta.add = seqLen;
-        meta.file_name = files.name;
-        meta.file_flag = KVMeta::PendingRead;
-        meta.seqlen_in_disk = seqLen;
-        meta.layer_index = 0;
-        ++meta.prefix_session_id;
+        sequence.currentLength = 0;
+        sequence.setAppend(seqLen);
+        sequence.prefixFileName = files.name;
+        sequence.prefixAction = SequenceStatePolicy::PrefixAction::Load;
+        sequence.prefixLength = seqLen;
+        sequence.layerIndex = 0;
+        ++sequence.prefixSessionId;
         std::vector<float> actual;
         if (!readAttentionOutput(module, suffixInputs, actual)) {
             return false;
@@ -1180,6 +1227,7 @@ MNNTestSuiteRegister(AttentionPrefixCacheContinuousSessionTest, "op/attention_pr
 // A prefix flag flip skips resize, so the plan key and K/V quant widths must follow the KV storage mode.
 // Otherwise int8 rows are written where the next reader decodes float.
 class AttentionPrefixCacheModeSwitchTest : public AttentionTest {
+protected:
     bool runMode(int attentionMode, int precision, float tolerance, bool startDisk) {
         const int seqLen = 8;
         const std::string suffix = std::to_string(attentionMode) + (startDisk ? "_d" : "_m");
@@ -1192,9 +1240,10 @@ class AttentionPrefixCacheModeSwitchTest : public AttentionTest {
 
         std::vector<float> memRef;
         {
-            KVMeta meta;
-            meta.add = seqLen;
-            auto module = _makeAttentionModule(attentionMode, false, true, 1, &meta);
+            auto meta = MNN::makeSequenceContext();
+            auto& sequence = *meta->get<MNN::SequenceStatePolicy>();
+            sequence.setAppend(seqLen);
+            auto module = _makeAttentionModule(attentionMode, false, true, 1, meta);
             if (!module || !readAttentionOutput(module, inputs, memRef)) {
                 return false;
             }
@@ -1202,28 +1251,30 @@ class AttentionPrefixCacheModeSwitchTest : public AttentionTest {
         // The continuation stays on disk so the readback reference shares its float layout.
         std::vector<float> diskRef, diskSeqRef;
         {
-            KVMeta meta;
-            meta.add = seqLen;
-            meta.file_name = refFiles.name;
-            meta.file_flag = KVMeta::PendingWrite;
-            meta.layer_nums = 1;
-            meta.prefix_session_id = 1;
-            auto module = _makeAttentionModule(attentionMode, false, true, 1, &meta, kAttentionPrefixCacheDir);
+            auto meta = MNN::makeSequenceContext();
+            auto& sequence = *meta->get<MNN::SequenceStatePolicy>();
+            sequence.setAppend(seqLen);
+            sequence.prefixFileName = refFiles.name;
+            sequence.prefixAction = SequenceStatePolicy::PrefixAction::Save;
+            sequence.layerCount = 1;
+            sequence.prefixSessionId = 1;
+            auto module = _makeAttentionModule(attentionMode, false, true, 1, meta, kAttentionPrefixCacheDir);
             if (!module || !readAttentionOutput(module, inputs, diskRef)) {
                 return false;
             }
-            meta.sync();
-            meta.add = seqLen;
-            meta.file_flag = KVMeta::NoChange;
+            sequence.sync();
+            sequence.setAppend(seqLen);
+            sequence.prefixAction = SequenceStatePolicy::PrefixAction::None;
             if (!readAttentionOutput(module, inputs, diskSeqRef)) {
                 return false;
             }
         }
 
-        KVMeta meta;
-        meta.layer_nums = 1;
-        meta.prefix_session_id = 1;
-        auto module = _makeAttentionModule(attentionMode, false, true, 1, &meta, kAttentionPrefixCacheDir);
+        auto meta = MNN::makeSequenceContext();
+        auto& sequence = *meta->get<MNN::SequenceStatePolicy>();
+        sequence.layerCount = 1;
+        sequence.prefixSessionId = 1;
+        auto module = _makeAttentionModule(attentionMode, false, true, 1, meta, kAttentionPrefixCacheDir);
         if (!module) {
             return false;
         }
@@ -1231,16 +1282,16 @@ class AttentionPrefixCacheModeSwitchTest : public AttentionTest {
         for (int phase = 0; phase < 3; ++phase) {
             const bool disk = (phase % 2 == 0) == startDisk;
             // previous == remove forces a fresh alloc, so the storage mode is re-decided each phase.
-            meta.previous = phase == 0 ? 0 : seqLen;
-            meta.remove = phase == 0 ? 0 : seqLen;
-            meta.add = seqLen;
-            meta.file_name = disk ? files.name : "";
-            meta.file_flag = disk ? KVMeta::PendingWrite : KVMeta::NoChange;
+            sequence.currentLength = phase == 0 ? 0 : seqLen;
+            sequence.erase(0, sequence.currentLength);
+            sequence.setAppend(seqLen);
+            sequence.prefixFileName = disk ? files.name : "";
+            sequence.prefixAction = disk ? SequenceStatePolicy::PrefixAction::Save : SequenceStatePolicy::PrefixAction::None;
             if (!readAttentionOutput(module, inputs, phaseOut[phase])) {
                 MNN_ERROR("mode switch mode=%d phase %d forward failed\n", attentionMode, phase);
                 return false;
             }
-            meta.sync();
+            sequence.sync();
         }
         for (int phase = 0; phase < 3; ++phase) {
             const bool disk = (phase % 2 == 0) == startDisk;
@@ -1256,14 +1307,15 @@ class AttentionPrefixCacheModeSwitchTest : public AttentionTest {
         }
 
         // Cross-instance readback only matches if the writer's row widths dropped quantization.
-        KVMeta readMeta;
-        readMeta.add = seqLen;
-        readMeta.file_name = files.name;
-        readMeta.file_flag = KVMeta::PendingRead;
-        readMeta.seqlen_in_disk = seqLen;
-        readMeta.layer_nums = 1;
-        readMeta.prefix_session_id = 2;
-        auto reader = _makeAttentionModule(attentionMode, false, true, 1, &readMeta, kAttentionPrefixCacheDir);
+        auto readMeta = MNN::makeSequenceContext();
+        auto& readSequence = *readMeta->get<MNN::SequenceStatePolicy>();
+        readSequence.setAppend(seqLen);
+        readSequence.prefixFileName = files.name;
+        readSequence.prefixAction = SequenceStatePolicy::PrefixAction::Load;
+        readSequence.prefixLength = seqLen;
+        readSequence.layerCount = 1;
+        readSequence.prefixSessionId = 2;
+        auto reader = _makeAttentionModule(attentionMode, false, true, 1, readMeta, kAttentionPrefixCacheDir);
         std::vector<float> readBack;
         if (!reader || !readAttentionOutput(reader, inputs, readBack)) {
             MNN_ERROR("mode switch mode=%d cross-instance read failed\n", attentionMode);
@@ -1286,8 +1338,7 @@ public:
         if (forwardType == MNN_FORWARD_METAL && precision != (int)MNN::BackendConfig::Precision_High) {
             tolerance = 0.1f;
         }
-        // attentionOption % 8: 0 = float KV, 1 = int8 K, 2 = int8 K + V.
-        // Starting on disk is what exercises quantization being restored on the way back into memory.
+        // Exercise float and int8 K/V in both directions. E4M3 runs in metal/fp8/prefix_switch.
         for (int mode : {8, 10}) {
             for (bool startDisk : {false, true}) {
                 if (!runMode(mode, precision, tolerance, startDisk)) {
@@ -1303,6 +1354,17 @@ MNNTestSuiteRegister(AttentionPrefixCacheModeSwitchTest, "op/attention_prefix_ca
 
 #ifndef _WIN32
 static int countOpenFds() {
+#ifdef MNN_BUILD_FOR_IOS
+    // The iOS app sandbox denies directory access to /dev/fd.
+    const int limit = getdtablesize();
+    int count = 0;
+    for (int fd = 0; fd < limit; ++fd) {
+        if (fcntl(fd, F_GETFD) != -1) {
+            ++count;
+        }
+    }
+    return count;
+#else
     auto dir = opendir("/dev/fd");
     if (dir == nullptr) {
         return -1;
@@ -1315,6 +1377,7 @@ static int countOpenFds() {
     }
     closedir(dir);
     return count;
+#endif
 }
 
 static std::vector<std::string> listDirEntries(const std::string& path) {
@@ -1383,14 +1446,15 @@ public:
 
         {
             AttentionPrefixCacheFiles files("attention_missing", kAttentionFailureDir);
-            KVMeta meta;
-            meta.add = seqLen;
-            meta.file_name = files.name;
-            meta.file_flag = KVMeta::PendingRead;
-            meta.seqlen_in_disk = seqLen;
-            meta.layer_nums = 1;
+            auto meta = MNN::makeSequenceContext();
+            auto& sequence = *meta->get<MNN::SequenceStatePolicy>();
+            sequence.setAppend(seqLen);
+            sequence.prefixFileName = files.name;
+            sequence.prefixAction = SequenceStatePolicy::PrefixAction::Load;
+            sequence.prefixLength = seqLen;
+            sequence.layerCount = 1;
             {
-                auto module = _makeAttentionModule(8, false, true, 1, &meta, kAttentionFailureDir);
+                auto module = _makeAttentionModule(8, false, true, 1, meta, kAttentionFailureDir);
                 if (!module || !expectForwardFailure(module, inputs, "missing prefix")) {
                     return false;
                 }
@@ -1405,14 +1469,15 @@ public:
             if (!files.resize(".k", rowBytes * (seqLen / 2)) || !files.resize(".v", rowBytes * (seqLen / 2))) {
                 return false;
             }
-            KVMeta meta;
-            meta.add = seqLen;
-            meta.file_name = files.name;
-            meta.file_flag = KVMeta::PendingRead;
-            meta.seqlen_in_disk = seqLen;
-            meta.layer_nums = 1;
+            auto meta = MNN::makeSequenceContext();
+            auto& sequence = *meta->get<MNN::SequenceStatePolicy>();
+            sequence.setAppend(seqLen);
+            sequence.prefixFileName = files.name;
+            sequence.prefixAction = SequenceStatePolicy::PrefixAction::Load;
+            sequence.prefixLength = seqLen;
+            sequence.layerCount = 1;
             {
-                auto module = _makeAttentionModule(8, false, true, 1, &meta, kAttentionFailureDir);
+                auto module = _makeAttentionModule(8, false, true, 1, meta, kAttentionFailureDir);
                 if (!module || !expectForwardFailure(module, inputs, "truncated prefix")) {
                     return false;
                 }
@@ -1425,28 +1490,29 @@ public:
         // RLIMIT_FSIZE forces the failure deterministically instead of waiting for OOM.
         {
             AttentionPrefixCacheFiles files("attention_expand_fail", kAttentionFailureDir);
-            KVMeta meta;
-            meta.add = seqLen;
-            meta.file_name = files.name;
-            meta.file_flag = KVMeta::PendingWrite;
-            meta.layer_nums = 1;
+            auto meta = MNN::makeSequenceContext();
+            auto& sequence = *meta->get<MNN::SequenceStatePolicy>();
+            sequence.setAppend(seqLen);
+            sequence.prefixFileName = files.name;
+            sequence.prefixAction = SequenceStatePolicy::PrefixAction::Save;
+            sequence.layerCount = 1;
             {
-                auto module = _makeAttentionModule(8, false, true, 1, &meta, kAttentionFailureDir);
+                auto module = _makeAttentionModule(8, false, true, 1, meta, kAttentionFailureDir);
                 std::vector<float> output;
                 if (!module || !readAttentionOutput(module, inputs, output)) {
                     return false;
                 }
-                meta.sync();
+                sequence.sync();
                 const int growLen = 512;
                 srand(2025);
                 generateInput(growLen, precision);
                 generateMask(growLen, growLen);
                 VARPS growInputs{Query, Key, Value, Mask};
-                int reserve[] = {2, 4};
-                meta.add = growLen;
-                meta.reserve = reserve;
-                meta.n_reserve = 1;
-                meta.file_flag = KVMeta::NoChange;
+                sequence.setAppend(growLen);
+                // Compact retained rows before appending the larger block.
+                sequence.erase(0, 2);
+                sequence.erase(6, seqLen - 6);
+                sequence.prefixAction = SequenceStatePolicy::PrefixAction::None;
 
                 struct rlimit oldLimit;
                 if (getrlimit(RLIMIT_FSIZE, &oldLimit) != 0) {
@@ -1471,40 +1537,41 @@ public:
         // A retain flag outliving its prefix cleanup keeps later reads' temp files and descriptors alive.
         {
             AttentionPrefixCacheFiles files("attention_cycles", kAttentionFailureDir);
-            KVMeta meta;
-            meta.layer_nums = 1;
+            auto meta = MNN::makeSequenceContext();
+            auto& sequence = *meta->get<MNN::SequenceStatePolicy>();
+            sequence.layerCount = 1;
             {
-                auto module = _makeAttentionModule(8, false, true, 1, &meta, kAttentionFailureDir);
+                auto module = _makeAttentionModule(8, false, true, 1, meta, kAttentionFailureDir);
                 if (!module) {
                     return false;
                 }
                 auto cycle = [&](int sessionId) -> bool {
                     std::vector<float> output;
-                    meta.previous = 0;
-                    meta.remove = 0;
-                    meta.add = seqLen;
-                    meta.file_name = files.name;
-                    meta.file_flag = KVMeta::PendingWrite;
-                    meta.prefix_session_id = sessionId;
+                    sequence.currentLength = 0;
+                    sequence.clearErases();
+                    sequence.setAppend(seqLen);
+                    sequence.prefixFileName = files.name;
+                    sequence.prefixAction = SequenceStatePolicy::PrefixAction::Save;
+                    sequence.prefixSessionId = sessionId;
                     if (!readAttentionOutput(module, inputs, output)) {
                         return false;
                     }
-                    meta.sync();
-                    meta.previous = 0;
-                    meta.remove = 0;
-                    meta.add = seqLen;
-                    meta.file_flag = KVMeta::PendingRead;
-                    meta.seqlen_in_disk = seqLen;
-                    meta.layer_index = 0;
+                    sequence.sync();
+                    sequence.currentLength = 0;
+                    sequence.clearErases();
+                    sequence.setAppend(seqLen);
+                    sequence.prefixAction = SequenceStatePolicy::PrefixAction::Load;
+                    sequence.prefixLength = seqLen;
+                    sequence.layerIndex = 0;
                     if (!readAttentionOutput(module, inputs, output)) {
                         return false;
                     }
-                    meta.sync();
-                    meta.remove = meta.previous;
-                    meta.add = seqLen;
-                    meta.file_name = "";
-                    meta.file_flag = KVMeta::NoChange;
-                    meta.seqlen_in_disk = 0;
+                    sequence.sync();
+                    sequence.erase(0, sequence.currentLength);
+                    sequence.setAppend(seqLen);
+                    sequence.prefixFileName = "";
+                    sequence.prefixAction = SequenceStatePolicy::PrefixAction::None;
+                    sequence.prefixLength = 0;
                     return readAttentionOutput(module, inputs, output);
                 };
                 if (!cycle(1)) { // warm-up: lazy pipeline / allocator init is not a leak
@@ -1780,15 +1847,15 @@ private:
             MNN_ERROR("attention_cache_bidirectional: failed to build module\n");
             return std::numeric_limits<float>::max();
         }
-        gMeta.previous = 0;
-        gMeta.remove   = 0;
-        gMeta.add      = seqLen;
+        attentionSequence().currentLength = 0;
+        attentionSequence().clearErases();
+        attentionSequence().setAppend(seqLen);
         auto outputs = attn->onForward({Q, K, V, Mask});
         if (outputs.empty() || !outputs[0].get()) {
             MNN_ERROR("attention_cache_bidirectional: forward failed\n");
             return std::numeric_limits<float>::max();
         }
-        gMeta.sync();
+        attentionSequence().sync();
 
         auto logical = _Convert(outputs[0], NCHW);
         const float* got = logical->readMap<float>();
@@ -1838,7 +1905,7 @@ MNNTestSuiteRegister(AttentionCacheBidirectionalTest, "op/attention_cache_bidire
 //
 // Decode-phase flash attention derives its logical KV block width and the physical V-cache chunk
 // size from the thread count and quant mode (CPUAttention.cpp:468-481 and
-// CPUKVCacheManager.hpp:109-114). A logical block that indexes a differently-chunked physical
+// CPUKVCache.hpp). A logical block that indexes a differently-chunked physical
 // layout only reads wrong rows *past the first chunk*, so nothing is observable until kv grows
 // past 64 / 256 / 2048. op/attention never decodes past kv=101, which is why the original
 // occurrence of exactly this bug had to be caught by an llm_demo long-prompt canary.
@@ -1956,9 +2023,9 @@ private:
         std::shared_ptr<NaiveAttention> ref(new NaiveAttention);
         ref->appendHistory(prefillKey, prefillValue, prefill);
 
-        gMeta.previous = 0;
-        gMeta.remove = 0;
-        gMeta.add = prefill;
+        attentionSequence().currentLength = 0;
+        attentionSequence().clearErases();
+        attentionSequence().setAppend(prefill);
         auto module = _makeAttentionModule(hint, false, false, numThread);
         {
             auto Qp = vector_to_var(pq);
@@ -1966,7 +2033,7 @@ private:
             auto Vp = vector_to_var(prefillValue);
             module->onForward({Qp, Kp, Vp, scalarMask()});
         }
-        gMeta.sync();
+        attentionSequence().sync();
 
         std::vector<std::vector<int>> noMask;
         for (int s = 0; s < steps; ++s) {
@@ -1975,9 +2042,9 @@ private:
             auto k1 = sliceRow(key, prefill + s);
             auto v1 = sliceRow(value, prefill + s);
             expected_result = ref->onExecute(q1, k1, v1, noMask, 1);
-            gMeta.add = 1;
+            attentionSequence().setAppend(1);
             Output = module->onForward({vector_to_var(q1), vector_to_var(k1), vector_to_var(v1), scalarMask()})[0];
-            gMeta.sync();
+            attentionSequence().sync();
             if (!compareResult(1)) {
                 MNN_PRINT("Error: %s failed at decode step %d (kvLen=%d, probe=%d)\n", tag, s, kvLen,
                           probeTarget(s, kvLen));
@@ -2003,9 +2070,9 @@ private:
 
         for (int pass = 0; pass < 2; ++pass) {
             const int hint = (pass == 0 ? 0 : 8) + quantMode; // pass0 = flash off, pass1 = flash on
-            gMeta.previous = 0;
-            gMeta.remove = 0;
-            gMeta.add = prefill;
+            attentionSequence().currentLength = 0;
+            attentionSequence().clearErases();
+            attentionSequence().setAppend(prefill);
             auto module = _makeAttentionModule(hint, false, false, numThread);
             {
                 auto Qp = vector_to_var(pq);
@@ -2013,16 +2080,16 @@ private:
                 auto Vp = vector_to_var(prefillValue);
                 module->onForward({Qp, Kp, Vp, scalarMask()});
             }
-            gMeta.sync();
+            attentionSequence().sync();
             for (int s = 0; s < steps; ++s) {
                 const int kvLen = prefill + s + 1;
                 auto q1 = genProbeQuery(key, probeTarget(s, kvLen));
                 auto k1 = sliceRow(key, prefill + s);
                 auto v1 = sliceRow(value, prefill + s);
-                gMeta.add = 1;
+                attentionSequence().setAppend(1);
                 auto out =
                     module->onForward({vector_to_var(q1), vector_to_var(k1), vector_to_var(v1), scalarMask()})[0];
-                gMeta.sync();
+                attentionSequence().sync();
                 const float* ptr = out->readMap<float>();
                 if (pass == 0) {
                     captured[s].assign(ptr, ptr + outSize);
@@ -2066,13 +2133,14 @@ private:
         std::shared_ptr<NaiveAttention> ref(new NaiveAttention);
         ref->appendHistory(prefillKey, prefillValue, prefill);
 
-        KVMeta meta;
-        meta.previous = 0;
-        meta.remove = 0;
-        meta.add = prefill;
-        auto module = _makeAttentionModule(8, false, false, 1, &meta);
+        auto meta = MNN::makeSequenceContext();
+        auto& sequence = *meta->get<MNN::SequenceStatePolicy>();
+        sequence.currentLength = 0;
+        sequence.clearErases();
+        sequence.setAppend(prefill);
+        auto module = _makeAttentionModule(8, false, false, 1, meta);
         module->onForward({vector_to_var(pq), vector_to_var(prefillKey), vector_to_var(prefillValue), scalarMask()});
-        meta.sync();
+        sequence.sync();
 
         auto q1 = genProbeQuery(key, prefill);
         auto k1 = sliceRow(key, prefill);
@@ -2091,10 +2159,10 @@ private:
             writeTensor3(Q, q1);
             writeTensor3(K, k1);
             writeTensor3(V, v1);
-            meta.add = 1;
+            sequence.setAppend(1);
             Output = nullptr;
             Output = module->onForward({Q, K, V, mask})[0];
-            meta.sync();
+            sequence.sync();
             if (!compareResult(1)) {
                 MNN_PRINT("Error: %s failed at decode step %d (kvLen=%d)\n", tag, s, row + 1);
                 return false;
@@ -2147,6 +2215,13 @@ public:
         HeadDim = 96;
         if (!runAgainstReference(8, 4, 60, 10, "t4 three wide tiles")) return false;
         HeadDim = 128;
+
+        // A matching query should still select its key after TurboQuant compression.
+        // Keep V unquantized and the history short to isolate the QK scale.
+        if (!runAgainstReference(11, 1, 2, 1, "TQ3 key scale") ||
+            !runAgainstReference(13, 1, 2, 1, "TQ4 key scale")) {
+            return false;
+        }
 
         // K-int8 KV cache: wide block is gated separately, use the flash on/off differential.
         if (!runFlashOnOffDiff(1, 1, 2040, 10, "quantK t1 kv crossing 2048"))
@@ -2230,44 +2305,59 @@ public:
         auto decodeValueVar = vector_to_var(decodeValue);
         std::vector<std::vector<int>> decodeMask;
 
-        gMeta.previous = 0;
-        gMeta.remove = 0;
-        gMeta.add = seqLen;
+        attentionSequence().currentLength = 0;
+        attentionSequence().clearErases();
+        attentionSequence().setAppend(seqLen);
         auto attn = _makeAttentionModule(8, true, true);
         Output = attn->onForward({Query, Key, Value, Mask})[0];
         if (!compareC4Result(seqLen, "NCHW Q/K/V prefill")) {
             return false;
         }
-        gMeta.sync();
+        attentionSequence().sync();
         expected_result = naiveAttention->onExecute(decodeQuery, decodeKey, decodeValue, decodeMask, 1);
-        gMeta.add = 1;
+        attentionSequence().setAppend(1);
         Output = attn->onForward({decodeQueryVar, decodeKeyVar, decodeValueVar, Mask})[0];
         if (!compareC4Result(1, "NCHW Q/K/V decode")) {
             return false;
         }
-        gMeta.sync();
+        attentionSequence().sync();
 
         std::shared_ptr<NaiveAttention> naiveAttentionValueC4(new NaiveAttention);
         expected_result = naiveAttentionValueC4->onExecute(query, key, value, mask, seqLen);
         auto valueC4 = vector_to_c4_value(value);
-        gMeta.previous = 0;
-        gMeta.remove = 0;
-        gMeta.add = seqLen;
+        attentionSequence().currentLength = 0;
+        attentionSequence().clearErases();
+        attentionSequence().setAppend(seqLen);
         auto attnValueC4 = _makeAttentionModule(8, true, true);
         Output = attnValueC4->onForward({Query, Key, valueC4, Mask})[0];
         if (!compareC4Result(seqLen, "NCHW Q/K and C4 V prefill")) {
             return false;
         }
-        gMeta.sync();
+        attentionSequence().sync();
+
+        if (seqLen == 32 && MNNTestSuite::get()->pStaus.forwardType == MNN_FORWARD_CPU) {
+            // The first 29 causal outputs must not depend on the three padding rows.
+            const int valid = 29;
+            attentionSequence().currentLength = 0;
+            attentionSequence().setAppend(valid);
+            auto padded = _makeAttentionModule(8, true, true);
+            Output = padded->onForward({Query, Key, valueC4, Mask})[0];
+            expected_result.resize(valid);
+            if (!compareC4Result(valid, "padded C4 value and output")) {
+                return false;
+            }
+            attentionSequence().sync();
+            attentionSequence().currentLength = seqLen;
+        }
 
         auto decodeValueC4 = vector_to_c4_value(decodeValue);
         expected_result = naiveAttentionValueC4->onExecute(decodeQuery, decodeKey, decodeValue, decodeMask, 1);
-        gMeta.add = 1;
+        attentionSequence().setAppend(1);
         Output = attnValueC4->onForward({decodeQueryVar, decodeKeyVar, decodeValueC4, Mask})[0];
         if (!compareC4Result(1, "NCHW Q/K and C4 V decode")) {
             return false;
         }
-        gMeta.sync();
+        attentionSequence().sync();
 
         return true;
     }
@@ -2279,27 +2369,27 @@ public:
 
         std::shared_ptr<NaiveAttention> outputTailNaive(new NaiveAttention);
         expected_result = outputTailNaive->onExecute(query, key, value, mask, seqLen);
-        gMeta.previous = 0;
-        gMeta.remove = 0;
-        gMeta.add = seqLen;
+        attentionSequence().currentLength = 0;
+        attentionSequence().clearErases();
+        attentionSequence().setAppend(seqLen);
         auto outputTailAttn = _makeAttentionModule(8, true, true);
         Output = outputTailAttn->onForward({Query, Key, Value, Mask})[0];
         if (!compareC4Result(seqLen, "NCHW Q/K/V with C4 tail output")) {
             return false;
         }
-        gMeta.sync();
+        attentionSequence().sync();
 
         std::shared_ptr<NaiveAttention> valueTailNaive(new NaiveAttention);
         expected_result = valueTailNaive->onExecute(query, key, value, mask, seqLen);
-        gMeta.previous = 0;
-        gMeta.remove = 0;
-        gMeta.add = seqLen;
+        attentionSequence().currentLength = 0;
+        attentionSequence().clearErases();
+        attentionSequence().setAppend(seqLen);
         auto valueTailAttn = _makeAttentionModule(8, true, true);
         Output = valueTailAttn->onForward({Query, Key, valueC4, Mask})[0];
         if (!compareC4Result(seqLen, "NCHW Q/K with C4 tail V/output")) {
             return false;
         }
-        gMeta.sync();
+        attentionSequence().sync();
 
         return true;
     }
@@ -2307,7 +2397,9 @@ public:
     virtual bool run(int precision) {
         OpenCLBufferScope clBufferScope;
         srand(2024);
-        return runOne(10, precision) && runOne(32, precision);
+        // Cross the fused prefill threshold with an odd row count, then append one decode token.
+        return runOne(10, precision) && runOne(32, precision) &&
+               (MNNTestSuite::get()->pStaus.forwardType != MNN_FORWARD_METAL || runOne(129, precision));
     }
 };
 
@@ -2356,11 +2448,11 @@ public:
             expected_result = naiveAttention->onExecute(query, key, value, mask, seq_len);
             for (bool outputC4 : {false, true}) {
                 auto attn = _makeAttentionModule(8, outputC4, true);
-                gMeta.previous = 0;
-                gMeta.add = seq_len;
+                attentionSequence().currentLength = 0;
+                attentionSequence().setAppend(seq_len);
                 auto output = attn->onForward({Query, Key, Value, Mask})[0];
                 Output = outputC4 ? _Convert(output, NCHW) : output;
-                gMeta.sync();
+                attentionSequence().sync();
                 if (!compareResult(seq_len)) {
                     printf("Error: head_dim 256 causal prefill (seq_len=%d, outputC4=%d) unit test failed!\n",
                            seq_len, outputC4);
@@ -2412,10 +2504,10 @@ public:
                 generateMask(seq_len, seq_len);
                 expected_result = naiveAttention->onExecute(query, key, value, mask, seq_len);
                 auto attn = _makeAttentionModule();
-                gMeta.previous = 0;
-                gMeta.add = seq_len;
+                attentionSequence().currentLength = 0;
+                attentionSequence().setAppend(seq_len);
                 Output = attn->onForward({Query, Key, Value, Mask})[0];
-                gMeta.sync();
+                attentionSequence().sync();
                 if (!compareResult(seq_len)) {
                     printf("Error: causal prefill (head_dim=%d, seq_len=%d) unit test failed!\n", head_dim, seq_len);
                     pass = false;
@@ -2520,9 +2612,9 @@ static std::shared_ptr<Module> _makeAttentionModuleQuant(int attentionMode, bool
     config.backendConfig = &bnConfig;
     config.numThread = 1;
     std::shared_ptr<Executor::RuntimeManager> rtmgr(Executor::RuntimeManager::createRuntimeManager(config));
-    rtmgr->setHintPtr(MNN::Interpreter::KVCACHE_INFO, &gMeta);
+    auto context = attentionContext();
     rtmgr->setHint(MNN::Interpreter::ATTENTION_OPTION, attentionMode);
-    std::shared_ptr<Module> m(Module::load({}, {}, (uint8_t*)buffer.data(), buffer.size(), rtmgr));
+    std::shared_ptr<Module> m(rtmgr->getInside()->loadModule({}, {}, {(uint8_t*)buffer.data(), buffer.size()}, rtmgr, nullptr, context));
     return m;
 }
 
@@ -2666,8 +2758,8 @@ protected:
         } else {
             module = _makeAttentionModule(quantMode, outputC4);
         }
-        gMeta.previous = 0;
-        gMeta.remove = 0;
+        attentionSequence().currentLength = 0;
+        attentionSequence().clearErases();
         if (chunked) {
             // Two prefills of prefill/2 each, exercising a second onResize on
             // top of a non-empty KV cache (the llm prompt-splitting pattern).
@@ -2682,24 +2774,24 @@ protected:
             // hazard is NOT the KV-growth memcpy this case was originally written
             // for -- with prefill=64 the cache expands once, at the first prefill,
             // with nothing to copy, so expandKVCacheInMem's CPU memcpy never races
-            // anything here. gMeta.sync() already rolls add into previous, so the
+            // anything here. attentionSequence().sync() already rolls add into previous, so the
             // second prefill must not touch previous.
             const int half = prefill / 2;
-            gMeta.add = half;
+            attentionSequence().setAppend(half);
             module->onForward({_rowsToVar(sliceHead(pq, half), batch), _rowsToVar(sliceHead(prefillKey, half), batch),
                                _rowsToVar(sliceHead(prefillValue, half), batch), _scalarMask()});
-            gMeta.sync();
+            attentionSequence().sync();
             Tensor3 prefillKeyTail(prefillKey.begin() + half, prefillKey.end());
             Tensor3 prefillValueTail(prefillValue.begin() + half, prefillValue.end());
-            gMeta.add = prefill - half;
+            attentionSequence().setAppend(prefill - half);
             module->onForward({_rowsToVar(sliceHead(pq, half), batch), _rowsToVar(prefillKeyTail, batch),
                                _rowsToVar(prefillValueTail, batch), _scalarMask()});
-            gMeta.sync();
+            attentionSequence().sync();
         } else if (prefill > 0) {
-            gMeta.add = prefill;
+            attentionSequence().setAppend(prefill);
             module->onForward({_rowsToVar(pq, batch), _rowsToVar(prefillKey, batch),
                                _rowsToVar(prefillValue, batch), _scalarMask()});
-            gMeta.sync();
+            attentionSequence().sync();
         }
 
         std::vector<std::vector<int>> noMask;
@@ -2711,7 +2803,7 @@ protected:
             auto k1 = sliceRow(key, prefill + s);
             auto v1 = sliceRow(value, prefill + s);
             expected_result = ref->onExecute(q1, k1, v1, noMask, 1);
-            gMeta.add = 1;
+            attentionSequence().setAppend(1);
             VARP maskVar;
             if (maskMode == 1) {
                 // Non-scalar but single-element all-zero ADD mask: the
@@ -2728,7 +2820,7 @@ protected:
             }
             Output = module->onForward({_rowsToVar(q1, batch), _rowsToVar(k1, batch), _rowsToVar(v1, batch),
                                         maskVar})[0];
-            gMeta.sync();
+            attentionSequence().sync();
             if (!compareDecodeBatch(batch, tolAbs, tolRel)) {
                 MNN_PRINT("Error: %s failed at decode step %d (kvLen=%d, probe=%d)\n", tag, s, kvLen,
                           probeTarget(s, kvLen));
@@ -2809,10 +2901,14 @@ public:
         bool pass = true;
         // Fused-prefill shapes (group 1/2/4/8, hd 64/128/256). batch>1 is not
         // covered: the KV cache is allocated per-token without a batch
-        // dimension (MetalKVCacheManager::onAlloc), so batch>1 prefill writes
+        // dimension (MetalKVCache::onAlloc), so batch>1 prefill writes
         // past the cache buffer; the engine itself only runs batch=1.
         pass &= runPrefillCase(16, 8, 128, 1, 192, 8, false, 0.0f, 0.0f, "g2 hd128 seq192");
         pass &= runPrefillCase(16, 8, 128, 1, 511, 8, false, 0.0f, 0.0f, "g2 hd128 seq511");
+        // Cross the 256-group query grid boundary with a partial final tile.
+        if (MNNTestSuite::get()->pStaus.forwardType == MNN_FORWARD_METAL) {
+            pass &= runPrefillCase(32, 8, 128, 1, 513, 8, false, 0.0f, 0.0f, "g4 hd128 seq513");
+        }
         pass &= runPrefillCase(16, 4, 128, 1, 192, 8, false, 0.0f, 0.0f, "g4 hd128");
         pass &= runPrefillCase(32, 4, 128, 1, 192, 8, false, 0.0f, 0.0f, "g8 hd128");
         pass &= runPrefillCase(16, 16, 128, 1, 192, 8, false, 0.0f, 0.0f, "g1 mqa hd128");
@@ -2861,9 +2957,9 @@ private:
         } else {
             module = _makeAttentionModule(quantMode, outputC4);
         }
-        gMeta.previous = 0;
-        gMeta.remove = 0;
-        gMeta.add = seq;
+        attentionSequence().currentLength = 0;
+        attentionSequence().clearErases();
+        attentionSequence().setAppend(seq);
         auto outputs = module->onForward({_rowsToVar(query, batch), _rowsToVar(key, batch), _rowsToVar(value, batch),
                                           _scalarMask()});
         if (outputs.empty() || !outputs[0].get()) {
@@ -2871,7 +2967,7 @@ private:
             return false;
         }
         Output = outputs[0];
-        gMeta.sync();
+        attentionSequence().sync();
         if (outputC4) {
             if (!compareC4Result(seq, tag)) {
                 MNN_PRINT("Error: %s (seq=%d, %dq/%dkv/hd%d, batch=%d) unit test failed!\n", tag, seq,
@@ -2917,6 +3013,490 @@ private:
 MNNTestSuiteRegister(AttentionDecodeTest, "op/attention_decode");
 MNNTestSuiteRegister(AttentionPrefillPathTest, "op/attention_prefill_paths");
 
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+static std::shared_ptr<Executor> metalAttentionExecutor() {
+    const auto status = MNNTestSuite::get()->pStaus;
+    MNN::BackendConfig config;
+    config.memory = (MNN::BackendConfig::MemoryMode)status.memory;
+    config.precision = (MNN::BackendConfig::PrecisionMode)status.precision;
+    config.power = (MNN::BackendConfig::PowerMode)status.power;
+    return Executor::newExecutor(MNN_FORWARD_METAL, config, std::max(status.thread, 1));
+}
+
+class AttentionFp8PrefixSwitchTest : public AttentionPrefixCacheModeSwitchTest {
+public:
+    bool run(int precision) override {
+        if (!MNN::MetalFp8::deviceSupported()) {
+            ++MNNTestSuite::get()->skipped;
+            return true;
+        }
+        ExecutorScope scope(metalAttentionExecutor());
+        const float tolerance = precision == MNN::BackendConfig::Precision_High ? _opExprDiffThreshold(precision) : 0.1f;
+        return MNNCreateDir(kAttentionPrefixCacheDir) && runMode(15, precision, tolerance, false) &&
+               runMode(15, precision, tolerance, true);
+    }
+};
+MNNTestSuiteRegister(AttentionFp8PrefixSwitchTest, "metal/fp8/prefix_switch");
+
+// Reject unquantized KV/Q/P references to distinguish the native path from fallback.
+class AttentionFp8Test : public MNNTestCase {
+public:
+    virtual bool run(int precision) override {
+        auto suite = MNNTestSuite::get();
+        if (MNN_FORWARD_METAL != (MNNForwardType)suite->pStaus.forwardType) {
+            return true;
+        }
+        if (!MNN::MetalFp8::deviceSupported()) {
+            ++suite->skipped;
+            MNN_PRINT("\tskip: Metal FP8 attention needs the tensor-op build, SDK/OS 27+ and an Apple11+ GPU\n");
+            return true;
+        }
+        ExecutorScope scope(metalAttentionExecutor());
+        mPrecision = precision;
+        mHalf = precision != (int)MNN::BackendConfig::Precision_High;
+        MNN_PRINT("attention_fp8: option=15, no scales; eligible causal prefill expected_path=%s\n",
+                  mFaTcEnabled ? "FA-TC(FP8-Q/KV/P)"
+                               : (mHalf ? "fallback(FP16-Q/decoded-FP8-KV)"
+                                        : "fallback(FP32-Q/decoded-FP8-KV)"));
+        return runOne(2, 16, 4, 128, true, true, Causal, false, "S16 D128 B2 C4 V/output") &&
+               runOne(1, 64, 4, 64, false, false, Causal, false, "S64 D64") &&
+               runOne(1, 64, 4, 64, false, false, Causal, false, "S64 D64 KV1 unaligned stride", 1) &&
+               runOne(1, 64, 6, 64, false, false, Causal, false, "S64 D64 KV3 unaligned stride", 3) &&
+               runOne(2, 64, 4, 64, true, true, Causal, false, "S64 D64 B2 KV1 aligned stride", 1) &&
+               runOne(2, 77, 4, 128, true, true, Causal, false, "S77 D128 B2 C4 V/output") &&
+               runOne(2, 77, 8, 256, true, true, Causal, false, "S77 D256 B2 C4 V/output") &&
+               runOne(1, 129, 8, 256, false, true, Causal, false, "S129 D256 GQA4 C4 output") &&
+               runOne(1, 320, 4, 128, true, false, Causal, false, "S320 D128 C4 V") &&
+               runOne(1, 512, 4, 64, false, true, Causal, false, "S512 D64 C4 output") &&
+               runOne(1, 512, 4, 128, false, true, Causal, false, "S512 D128 C4 output") &&
+               runOne(2, 7, 4, 64, true, true, Causal, true, "short prefill RNE/saturation") &&
+               runOne(2, 77, 4, 128, false, false, Bidirectional, false, "bidirectional B2") &&
+               runOne(2, 64, 4, 64, true, true, Dense, false, "dense mask B2 C4") &&
+               runIncremental(4, 65) && runIncremental(2) && runIncremental(4) && runIncremental(8) &&
+               runIncremental(4, 128) && runIncremental(8, 256) && runIncremental(4, 192) &&
+               runIncremental(8, 128, 480) && runLongHistory(64) && runLongHistory(128);
+    }
+
+private:
+    enum MaskMode { Causal, Bidirectional, Dense };
+    enum Quantization { QuantKV = 1, QuantQ = 2, QuantP = 4 };
+    struct Input {
+        int length;
+        std::vector<float> query, key, value;
+    };
+    struct Error {
+        float maximum = 0.0f;
+        double relativeL2 = 0.0;
+        size_t rejected = 0;
+        size_t worst = 0;
+        bool finite = true;
+    };
+
+    static uint32_t _hash(uint32_t a, uint32_t b, uint32_t c) {
+        uint32_t h = a * 2654435761u + b * 2246822519u + c * 3266489917u;
+        h ^= h >> 15;
+        h *= 2246822519u;
+        h ^= h >> 13;
+        return h;
+    }
+    static float fp8(float value) { return MNN::MetalFp8::decode(MNN::MetalFp8::encode(value)); }
+    static float half(float value) {
+        uint32_t bits;
+        ::memcpy(&bits, &value, sizeof(bits));
+        const unsigned exponent = (bits >> 23) & 255;
+        uint16_t result = (bits >> 16) & 0x8000;
+        if (exponent == 255) {
+            return value;
+        }
+        if (exponent > 142) {
+            result |= 0x7c00;
+        } else if (exponent >= 102) {
+            const bool normal = exponent >= 113;
+            const unsigned shift = normal ? 13 : 126 - exponent;
+            const unsigned mantissa = (bits & 0x7fffff) | (normal ? 0 : 0x800000);
+            unsigned rounded = mantissa >> shift;
+            const unsigned remainder = mantissa & ((1u << shift) - 1);
+            const unsigned midpoint = 1u << (shift - 1);
+            rounded += remainder > midpoint || (remainder == midpoint && (rounded & 1));
+            result |= (normal ? (exponent - 112) << 10 : 0) + rounded;
+        }
+        return MNN::MetalFp8::decodeFp16(result);
+    }
+    float physical(float value) const { return mHalf ? half(value) : value; }
+    static float noise(int batch, int token, int head, int dim, int stream) {
+        return (float)(_hash(token + batch * 1009u, head + stream * 131u, dim + stream * 7919u) % 2001u) /
+                   1000.0f -
+               1.0f;
+    }
+    static float keyValue(int batch, int token, int head, int dim) {
+        return 1.6f * (1.0f + 0.1f * ((token / 32) % 4)) * noise(batch, token, head, dim, 1) + 0.03f * (token % 5) +
+               0.07f * batch;
+    }
+    Input generate(int length, int firstToken, bool edges = false) const {
+        Input input;
+        input.length = length;
+        input.query.resize(mBatch * length * mHeads * mDim);
+        input.key.resize(mBatch * length * mKvHeads * mDim);
+        input.value.resize(input.key.size());
+        const float edgeValues[] = {500.0f,        -500.0f,        1.0625f,  1.1875f,  0.0009765625f,
+                                    0.0029296875f, -0.0029296875f, 1.06251f, -1.18749f};
+        for (int b = 0; b < mBatch; ++b) {
+            for (int s = 0; s < length; ++s) {
+                const int token = firstToken + s;
+                for (int h = 0; h < mKvHeads; ++h) {
+                    for (int d = 0; d < mDim; ++d) {
+                        const int i = ((b * length + s) * mKvHeads + h) * mDim + d;
+                        input.key[i] = keyValue(b, token, h, d);
+                        input.value[i] = 2.4f * noise(b, token, h, d, 2) + 0.13f * ((token + 3 * h) % 7 - 3);
+                        if (edges && d < (int)(sizeof(edgeValues) / sizeof(float))) {
+                            input.value[i] = edgeValues[d] * ((b + token) % 2 ? -1.0f : 1.0f);
+                        }
+                    }
+                }
+                for (int h = 0; h < mHeads; ++h) {
+                    int target = (17 * token + 11 * h + 3 * b) % (token + 1);
+                    if (length == 1) {
+                        const int probes[] = {0, std::min(31, token), token / 2, token};
+                        target = probes[(token + h + b) % 4];
+                    }
+                    for (int d = 0; d < mDim; ++d) {
+                        const int i = ((b * length + s) * mHeads + h) * mDim + d;
+                        input.query[i] = (0.55f + 0.04f * (h % 4)) * keyValue(b, target, h / (mHeads / mKvHeads), d) +
+                                         0.25f * noise(b, token, h, d, 3);
+                    }
+                }
+            }
+        }
+        return input;
+    }
+    static VARP tensor(const std::vector<float>& data, const std::vector<int>& shape) {
+        auto result = _Input(shape, NCHW, halide_type_of<float>());
+        ::memcpy(result->writeMap<float>(), data.data(), data.size() * sizeof(float));
+        result->unMap();
+        return result;
+    }
+    VARP valueTensor(const Input& input) const {
+        if (!mValueC4) {
+            return tensor(input.value, {mBatch, input.length, mKvHeads, mDim});
+        }
+        return _Convert(tensor(input.value, {mBatch * input.length, mKvHeads * mDim, 1, 1}), NC4HW4);
+    }
+    static float maskBias(int batch, int query, int key) {
+        return (3 * key + 7 * query + batch) % 11 < 3 ? kMaskNegative : 0.0f;
+    }
+    VARP maskTensor(int length, MaskMode mode) const {
+        if (mode == Causal) {
+            return _Scalar<float>(MNN::kAttentionMaskCausal);
+        }
+        if (mode == Bidirectional) {
+            return tensor({MNN::kAttentionMaskBidirectional}, {1});
+        }
+        std::vector<float> bias(mBatch * length * mLength);
+        for (int b = 0; b < mBatch; ++b) {
+            for (int q = 0; q < length; ++q) {
+                for (int k = 0; k < mLength; ++k) {
+                    bias[(b * length + q) * mLength + k] = maskBias(b, q, k);
+                }
+            }
+        }
+        return tensor(bias, {mBatch, 1, length, mLength});
+    }
+
+    void reset(int batch, int heads, int dim, bool valueC4, bool outputC4) {
+        mBatch = batch;
+        mHeads = heads;
+        mKvHeads = 2;
+        mDim = dim;
+        mValueC4 = valueC4;
+        mOutputC4 = outputC4;
+        mLength = 0;
+        mPhysicalKey.clear();
+        mPhysicalValue.clear();
+        mKey.clear();
+        mValue.clear();
+    }
+    void append(const Input& input) {
+        for (int s = 0; s < input.length; ++s) {
+            for (int b = 0; b < mBatch; ++b) {
+                for (int h = 0; h < mKvHeads; ++h) {
+                    for (int d = 0; d < mDim; ++d) {
+                        const int i = ((b * input.length + s) * mKvHeads + h) * mDim + d;
+                        const float k = physical(input.key[i]);
+                        const float v = physical(input.value[i]);
+                        mPhysicalKey.push_back(k);
+                        mPhysicalValue.push_back(v);
+                        mKey.push_back(fp8(k));
+                        mValue.push_back(fp8(v));
+                    }
+                }
+            }
+        }
+        mLength += input.length;
+    }
+    void compact(int remove, int keepTail) {
+        const int stride = mBatch * mKvHeads * mDim;
+        const int prefix = (mLength - remove) * stride;
+        const int tail = (mLength - keepTail) * stride;
+        for (auto data : {&mPhysicalKey, &mPhysicalValue, &mKey, &mValue}) {
+            std::copy(data->begin() + tail, data->end(), data->begin() + prefix);
+            data->resize(prefix + keepTail * stride);
+        }
+        mLength -= remove - keepTail;
+    }
+
+    std::vector<float> reference(const Input& input, MaskMode mask, bool faTc, unsigned quantization,
+                                 bool halfP = false) const {
+        const auto& key = quantization & QuantKV ? mKey : mPhysicalKey;
+        const auto& value = quantization & QuantKV ? mValue : mPhysicalValue;
+        const int past = mLength - input.length;
+        const float scale = 1.0f / sqrtf((float)mDim);
+        const float scaleLog2 = scale * 1.4426950408889634f;
+        std::vector<float> output(input.query.size());
+        std::vector<float> query(mDim), scores(mLength), numerator(mDim);
+        for (int b = 0; b < mBatch; ++b) {
+            for (int q = 0; q < input.length; ++q) {
+                const int visible = mask == Causal ? past + q + 1 : mLength;
+                for (int h = 0; h < mHeads; ++h) {
+                    const int outputOffset = ((b * input.length + q) * mHeads + h) * mDim;
+                    const int kh = h / (mHeads / mKvHeads);
+                    for (int d = 0; d < mDim; ++d) {
+                        const float x = physical(input.query[outputOffset + d]);
+                        query[d] = faTc && (quantization & QuantQ) ? fp8(x) : x;
+                    }
+                    for (int k = 0; k < visible; ++k) {
+                        const int offset = ((k * mBatch + b) * mKvHeads + kh) * mDim;
+                        float dot = 0.0f;
+                        for (int d = 0; d < mDim; ++d) {
+                            dot += query[d] * key[offset + d];
+                        }
+                        scores[k] = dot * (faTc ? scaleLog2 : scale);
+                        if (mask == Dense) {
+                            scores[k] += maskBias(b, q, k);
+                        }
+                    }
+                    std::fill(numerator.begin(), numerator.end(), 0.0f);
+                    float denominator = 0.0f;
+                    if (faTc) {
+                        float maximum = -std::numeric_limits<float>::infinity();
+                        const int kvBlock = (mDim <= 128 && mLength >= 1024) ? 64 : 32;
+                        // Keep the online denominator unquantized so FP8 P rounding only affects PV.
+                        for (int block = 0; block < visible; block += kvBlock) {
+                            const int end = std::min(block + kvBlock, visible);
+                            float newMaximum = maximum;
+                            for (int k = block; k < end; ++k) {
+                                newMaximum = std::max(newMaximum, scores[k]);
+                            }
+                            const float factor = block == 0 ? 0.0f : exp2f(maximum - newMaximum);
+                            denominator *= factor;
+                            for (int d = 0; d < mDim; ++d) {
+                                numerator[d] *= factor;
+                            }
+                            float blockSum = 0.0f;
+                            for (int k = block; k < end; ++k) {
+                                const float p = exp2f(scores[k] - newMaximum);
+                                blockSum += p;
+                                const float operand = quantization & QuantP ? fp8(p) : p;
+                                const int offset = ((k * mBatch + b) * mKvHeads + kh) * mDim;
+                                for (int d = 0; d < mDim; ++d) {
+                                    numerator[d] += operand * value[offset + d];
+                                }
+                            }
+                            denominator += blockSum;
+                            maximum = newMaximum;
+                        }
+                    } else {
+                        const float maximum = *std::max_element(scores.begin(), scores.begin() + visible);
+                        for (int k = 0; k < visible; ++k) {
+                            scores[k] = expf(scores[k] - maximum);
+                            denominator += scores[k];
+                        }
+                        for (int k = 0; k < visible; ++k) {
+                            float p = scores[k] / denominator;
+                            p = halfP ? half(p) : p;
+                            const int offset = ((k * mBatch + b) * mKvHeads + kh) * mDim;
+                            for (int d = 0; d < mDim; ++d) {
+                                numerator[d] += p * value[offset + d];
+                            }
+                        }
+                        denominator = 1.0f;
+                    }
+                    for (int d = 0; d < mDim; ++d) {
+                        output[outputOffset + d] = physical(numerator[d] / denominator);
+                    }
+                }
+            }
+        }
+        return output;
+    }
+
+    static float tolerance(float value) { return 0.001f + 0.002f * fabsf(value); }
+    static Error error(const std::vector<float>& actual, const std::vector<float>& expected) {
+        Error result;
+        double squaredError = 0.0, squaredExpected = 0.0;
+        for (size_t i = 0; i < expected.size(); ++i) {
+            if (!std::isfinite(actual[i]) || !std::isfinite(expected[i])) {
+                result.finite = false;
+                result.maximum = std::numeric_limits<float>::infinity();
+                result.worst = i;
+                ++result.rejected;
+                continue;
+            }
+            const float diff = fabsf(actual[i] - expected[i]);
+            if (diff > result.maximum) {
+                result.maximum = diff;
+                result.worst = i;
+            }
+            result.rejected += diff > tolerance(expected[i]);
+            squaredError += (double)diff * diff;
+            squaredExpected += (double)expected[i] * expected[i];
+        }
+        result.relativeL2 = result.finite ? sqrt(squaredError / std::max(squaredExpected, 1.0e-30))
+                                          : std::numeric_limits<double>::infinity();
+        return result;
+    }
+    bool rejectCounterfactual(const std::vector<float>& actual, const std::vector<float>& expected,
+                              const std::vector<float>& wrong, const char* name, const char* tag) const {
+        size_t separated = 0;
+        for (size_t i = 0; i < expected.size(); ++i) {
+            separated += fabsf(expected[i] - wrong[i]) > tolerance(expected[i]) + tolerance(wrong[i]);
+        }
+        const auto result = error(actual, wrong);
+        MNN_PRINT("  %s reject %s: max_error=%.8g relL2=%.8g rejected=%zu separated=%zu\n", tag, name, result.maximum,
+                  result.relativeL2, result.rejected, separated);
+        return result.finite && separated >= 3 && result.rejected >= 3;
+    }
+    bool compare(VARP output, const Input& input, MaskMode mask, bool faTc, const char* tag) const {
+        auto logical = mOutputC4 ? _Convert(output, NCHW) : output;
+        auto info = logical->getInfo();
+        if (info == nullptr || info->size != input.query.size()) {
+            MNN_ERROR("attention_fp8 %s: output size mismatch\n", tag);
+            return false;
+        }
+        const float* ptr = logical->readMap<float>();
+        if (ptr == nullptr) {
+            MNN_ERROR("attention_fp8 %s: output mapping failed\n", tag);
+            return false;
+        }
+        std::vector<float> actual(ptr, ptr + input.query.size());
+        logical->unMap();
+        auto expected = reference(input, mask, faTc, faTc ? QuantKV | QuantQ | QuantP : QuantKV);
+        auto result = error(actual, expected);
+        bool halfP = false;
+        if (result.finite && result.rejected != 0 && !faTc && mHalf) {
+            auto rounded = reference(input, mask, false, QuantKV, true);
+            const auto roundedError = error(actual, rounded);
+            MNN_PRINT("attention_fp8 %s: float-P max_error=%.8g relL2=%.8g; half-P max_error=%.8g relL2=%.8g\n", tag,
+                      result.maximum, result.relativeL2, roundedError.maximum, roundedError.relativeL2);
+            if (roundedError.finite && roundedError.rejected == 0) {
+                halfP = true;
+                expected.swap(rounded);
+                result = roundedError;
+            }
+        }
+        MNN_PRINT("attention_fp8 %s: precision=%d expected_path=%s P=%s past=%d "
+                  "max_error=%.8g relL2=%.8g rejected=%zu\n", tag,
+                  mPrecision, faTc ? "FA-TC(FP8-Q/KV/P)"
+                                   : (mHalf ? "fallback(FP16-Q/decoded-FP8-KV)"
+                                            : "fallback(FP32-Q/decoded-FP8-KV)"),
+                  faTc ? "E4M3" : (halfP ? "FP16" : "FP32"), mLength - input.length, result.maximum,
+                  result.relativeL2, result.rejected);
+        bool correct = rejectCounterfactual(actual, expected, reference(input, mask, faTc, QuantQ | QuantP, halfP),
+                                            "unquantized KV", tag);
+        if (faTc) {
+            correct &= rejectCounterfactual(actual, expected, reference(input, mask, true, QuantKV | QuantP),
+                                            "unquantized Q", tag);
+            correct &= rejectCounterfactual(actual, expected, reference(input, mask, true, QuantKV | QuantQ),
+                                            "unquantized P", tag);
+        }
+        if (!result.finite || result.rejected != 0) {
+            MNN_ERROR("attention_fp8 %s: index=%zu actual=%.8g expected=%.8g atol=0.001 rtol=0.002\n", tag,
+                      result.worst, actual[result.worst], expected[result.worst]);
+            return false;
+        }
+        return correct;
+    }
+    bool forward(const std::shared_ptr<Module>& module, SequenceStatePolicy& meta, const Input& input, MaskMode mask, bool check,
+                 const char* tag) {
+        meta.setAppend(input.length);
+        append(input);
+        auto outputs = module->onForward({tensor(input.query, {mBatch, input.length, mHeads, mDim}),
+                                          tensor(input.key, {mBatch, input.length, mKvHeads, mDim}), valueTensor(input),
+                                          maskTensor(input.length, mask)});
+        if (outputs.empty() || outputs[0] == nullptr) {
+            MNN_ERROR("attention_fp8 %s: no output\n", tag);
+            return false;
+        }
+        const bool faTc = mFaTcEnabled && mask == Causal && input.length >= 64 &&
+                          (mBatch * mKvHeads * mDim) % 128 == 0 &&
+                          (mDim == 64 || mDim == 128 || mDim == 256);
+        const bool correct =
+            check ? compare(outputs[0], input, mask, faTc, tag) : outputs[0]->readMap<float>() != nullptr;
+        if (!check && correct) {
+            outputs[0]->unMap();
+        }
+        if (meta.sync() != MNN::SequenceStateError::None || meta.currentLength != mLength) {
+            MNN_ERROR("attention_fp8 %s: metadata/history length mismatch\n", tag);
+            return false;
+        }
+        return correct;
+    }
+    bool runOne(int batch, int length, int heads, int dim, bool valueC4, bool outputC4, MaskMode mask, bool edges,
+                const char* tag, int kvHeads = 2) {
+        reset(batch, heads, dim, valueC4, outputC4);
+        mKvHeads = kvHeads;
+        auto context = MNN::makeSequenceContext();
+        auto& meta = *context->get<SequenceStatePolicy>();
+        auto module = _makeAttentionModule(15, outputC4, false, -1, context);
+        return module != nullptr && forward(module, meta, generate(length, 0, edges), mask, true, tag);
+    }
+    bool runIncremental(int heads, int dim = 64, int prefillLength = 64) {
+        reset(2, heads, dim, true, true);
+        auto context = MNN::makeSequenceContext();
+        auto& meta = *context->get<SequenceStatePolicy>();
+        auto module = _makeAttentionModule(15, true, false, -1, context);
+        if (module == nullptr || !forward(module, meta, generate(prefillLength, 0), Causal, true, "incremental prefill B2")) {
+            return false;
+        }
+        for (int step = 0; step < 70; ++step) {
+            const bool check = step == 0 || step == 1 || step == 30 || step == 31 || step >= 62;
+            const auto tag = std::string("incremental decode ") + std::to_string(step);
+            if (!forward(module, meta, generate(1, prefillLength + step), Causal, check, tag.c_str())) {
+                return false;
+            }
+        }
+        if (!forward(module, meta, generate(64, prefillLength + 70), Causal, true, "continuation64 B2")) {
+            return false;
+        }
+        meta.erase(meta.currentLength - 48, 32);
+        compact(48, 16);
+        return forward(module, meta, generate(3, prefillLength + 134), Causal, true, "remove48 reserve-tail16 B2");
+    }
+    bool runLongHistory(int dim) {
+        reset(1, 4, dim, false, true);
+        auto context = MNN::makeSequenceContext();
+        auto& meta = *context->get<SequenceStatePolicy>();
+        auto module = _makeAttentionModule(15, true, false, -1, context);
+        // Only the continuation needs a quadratic reference; the prefix seeds the KV cache.
+        return module != nullptr && forward(module, meta, generate(2048, 0), Causal, false, "long history prefix") &&
+               forward(module, meta, generate(77, 2048), Causal, true, "S77 past2048 C4 output");
+    }
+
+    int mPrecision = 0;
+    int mBatch = 1;
+    int mHeads = 4;
+    int mKvHeads = 2;
+    int mDim = 64;
+    int mLength = 0;
+    bool mHalf = true;
+    bool mFaTcEnabled = true;
+    bool mValueC4 = false;
+    bool mOutputC4 = false;
+    std::vector<float> mPhysicalKey, mPhysicalValue, mKey, mValue;
+};
+
+MNNTestSuiteRegister(AttentionFp8Test, "metal/fp8/attention");
+#endif
+
 class AttentionKvCacheOOMTest : public MNNTestCase {
     static VARP scalarMask() {
         auto m = _Input({}, NCHW, halide_type_of<float>());
@@ -2950,9 +3530,9 @@ public:
         const int kRealSeq = 8;
         const size_t kClaimedSeq = 2000000000;
 
-        gMeta.previous = 0;
-        gMeta.remove = 0;
-        gMeta.add = kClaimedSeq;
+        attentionSequence().currentLength = 0;
+        attentionSequence().clearErases();
+        attentionSequence().setAppend(kClaimedSeq);
         auto module = _makeAttentionModule();
         bool pass = true;
         if (nullptr == module) {
@@ -2969,10 +3549,10 @@ public:
             }
         }
         module.reset();
-        gMeta.sync();
-        gMeta.previous = 0;
-        gMeta.remove = 0;
-        gMeta.add = 0;
+        attentionSequence().sync();
+        attentionSequence().currentLength = 0;
+        attentionSequence().clearErases();
+        attentionSequence().setAppend(0);
         NumHead = savedNumHead;
         KvNumHead = savedKvNumHead;
         HeadDim = savedHeadDim;
@@ -3042,17 +3622,17 @@ class AttentionMetalDecodeEdgeTest : public AttentionDecodeTest {
             MNN_PRINT("Error: %s failed to build module\n", tag);
             return false;
         }
-        gMeta.previous = 0;
-        gMeta.remove = 0;
+        attentionSequence().currentLength = 0;
+        attentionSequence().clearErases();
         if (prefill > 0) {
-            gMeta.add = prefill;
+            attentionSequence().setAppend(prefill);
             auto prefOut = module->onForward({rowsPerBatchToVar(pqs), rowsPerBatchToVar(prefKeys),
                                               rowsPerBatchToVar(prefVals), _scalarMask()});
             if (prefOut.empty()) {
                 MNN_PRINT("Error: %s prefill failed\n", tag);
                 return false;
             }
-            gMeta.sync();
+            attentionSequence().sync();
         }
 
         std::vector<std::vector<int>> noMask;
@@ -3066,10 +3646,10 @@ class AttentionMetalDecodeEdgeTest : public AttentionDecodeTest {
                 v1[b] = Tensor3(values[b].begin() + prefill + s, values[b].begin() + prefill + s + 1);
                 exp[b] = refs[b]->onExecute(q1[b], k1[b], v1[b], noMask, 1);
             }
-            gMeta.add = 1;
+            attentionSequence().setAppend(1);
             auto outs = module->onForward(
                 {rowsPerBatchToVar(q1), rowsPerBatchToVar(k1), rowsPerBatchToVar(v1), _scalarMask()});
-            gMeta.sync();
+            attentionSequence().sync();
             if (outs.empty()) {
                 MNN_PRINT("Error: %s decode step %d returned empty\n", tag, s);
                 return false;

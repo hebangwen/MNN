@@ -56,8 +56,9 @@
 
 #include "CommonOpCreator.hpp"
 #include "MNNTestSuite.h"
+#include "RuntimeAttr.hpp"
 #include "MNN_generated.h"
-#include "core/KVMeta.hpp"
+#include "core/StatePolicies.hpp"
 
 using namespace MNN;
 using namespace MNN::Express;
@@ -182,7 +183,14 @@ std::shared_ptr<Executor::RuntimeManager> makeRuntime(int thread = 1) {
     bnConfig.power       = (BackendConfig::PowerMode)status.power;
     bnConfig.memory      = BackendConfig::Memory_Low;
     config.backendConfig = &bnConfig;
-    return std::shared_ptr<Executor::RuntimeManager>(Executor::RuntimeManager::createRuntimeManager(config));
+    std::shared_ptr<Executor::RuntimeManager> rtm(Executor::RuntimeManager::createRuntimeManager(config));
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+    const char* fp8Env = getenv("MNN_USE_FP8_COMPUTE");
+    if (status.forwardType == MNN_FORWARD_METAL && rtm && fp8Env != nullptr && atoi(fp8Env) > 0) {
+        rtm->setHint(Interpreter::FLOAT_COMPUTE_FORMAT, int(FloatFormat::FP8_E4M3));
+    }
+#endif
+    return rtm;
 }
 
 // A host _Input var is re-uploaded (and fp32->fp16 converted) on every
@@ -1280,21 +1288,21 @@ int chainHeadDim() {
     return 128;
 }
 
-// KVMeta holds a string and a vector, so it must not be a namespace-scope object (AGENTS.md).
-KVMeta& chainMeta() {
-    static KVMeta sMeta;
+// SequenceStatePolicy holds a string and a vector, so it must not be a namespace-scope object (AGENTS.md).
+const std::shared_ptr<MNN::ModuleContext>& chainContext() {
+    static auto sMeta = MNN::makeSequenceContext();
     return sMeta;
 }
 
 // The meta outlives each module: leftover capacity or previous length changes the cache alloc and kernel.
 void resetChainMeta() {
-    auto& meta      = chainMeta();
-    meta.previous   = 0;
-    meta.remove     = 0;
-    meta.add        = 0;
+    auto& meta      = *chainContext()->get<MNN::SequenceStatePolicy>();
+    meta.currentLength   = 0;
+    meta.clearErases();
+    meta.setAppend(0);
     meta.capacity   = 0;
-    meta.n_reserve  = 0;
-    meta.reserve    = nullptr;
+
+
 }
 
 // CPURoPE reads the first half as the even partners and the second half as the odd ones at the same angle,
@@ -1474,9 +1482,9 @@ std::shared_ptr<Module> makeChainModule(int layers) {
     bnConfig.memory      = BackendConfig::Memory_Low;
     config.backendConfig = &bnConfig;
     std::shared_ptr<Executor::RuntimeManager> rtmgr(Executor::RuntimeManager::createRuntimeManager(config));
-    rtmgr->setHintPtr(Interpreter::KVCACHE_INFO, &chainMeta());
+    auto context = chainContext();
     rtmgr->setHint(Interpreter::ATTENTION_OPTION, 8); // float qkv, no kv quant
-    return std::shared_ptr<Module>(Module::load({}, {}, (uint8_t*)buffer.data(), buffer.size(), rtmgr));
+    return std::shared_ptr<Module>(rtmgr->getInside()->loadModule({}, {}, {(uint8_t*)buffer.data(), buffer.size()}, rtmgr, nullptr, context));
 }
 
 double chainChecksum(const VARP& var) {
@@ -1530,7 +1538,7 @@ ChainTiming benchChain(int seq, int ctx, int loop, int layers, bool report) {
     auto hCtx                 = decode ? makeActivation(ctx, hidden, 0.11f, deviceResident) : hDecode;
     auto mask                 = _Input({}, NCHW, halide_type_of<float>());
     mask->writeMap<float>()[0] = 0.0f;
-    auto& meta                = chainMeta();
+    auto& meta                = *chainContext()->get<MNN::SequenceStatePolicy>();
     ChainTiming t;
     auto checkTokens = [&](const VARP& v, int want, const char* site) {
         const int got = (nullptr == v->getInfo()) ? -1 : v->getInfo()->dim[0];
@@ -1552,9 +1560,9 @@ ChainTiming benchChain(int seq, int ctx, int loop, int layers, bool report) {
 
     auto fill = [&](int n) {
         checkTokens(hCtx, n, "fill");
-        meta.previous = 0;
-        meta.remove   = 0;
-        meta.add      = n;
+        meta.currentLength = 0;
+        meta.clearErases();
+        meta.setAppend(n);
         auto out      = mod->onForward({hCtx, mask, rope[0].first, rope[0].second});
         out[0]->readMap<float>();
         out[0]->unMap();
@@ -1562,15 +1570,15 @@ ChainTiming benchChain(int seq, int ctx, int loop, int layers, bool report) {
     };
     auto prefillOnce = [&]() {
         checkTokens(hPrefill, seq, "prefill");
-        meta.previous = 0;
-        meta.remove   = 0;
-        meta.add      = seq;
+        meta.currentLength = 0;
+        meta.clearErases();
+        meta.setAppend(seq);
         return mod->onForward({hPrefill, mask, rope[0].first, rope[0].second});
     };
     auto decodeOnce = [&](int i) {
         checkTokens(hDecode, 1, "decode");
-        meta.remove = 0;
-        meta.add    = 1;
+        meta.clearErases();
+        meta.setAppend(1);
         auto out    = mod->onForward({hDecode, mask, rope[i + 1].first, rope[i + 1].second});
         meta.sync();
         return out;
@@ -1739,11 +1747,11 @@ public:
             }
             auto mask      = _Input({}, NCHW, halide_type_of<float>());
             mask->writeMap<float>()[0] = 0.0f;
-            auto& meta     = chainMeta();
+            auto& meta     = *chainContext()->get<MNN::SequenceStatePolicy>();
             auto runAt     = [&](int seq, int pos) {
-                meta.previous = 0;
-                meta.remove   = 0;
-                meta.add      = seq;
+                meta.currentLength = 0;
+                meta.clearErases();
+                meta.setAppend(seq);
                 auto cos      = ropeTable(seq, pos, headDim, false);
                 auto sin      = ropeTable(seq, pos, headDim, true);
                 auto out      = mod->onForward({hS, mask, cos, sin});
@@ -1759,10 +1767,10 @@ public:
                     first = pre;
                 }
                 // Decode against the cache the prefill just wrote.
-                meta.previous = S;
+                meta.currentLength = S;
                 for (int i = 0; i < 8; ++i) {
-                    meta.remove = 0;
-                    meta.add    = 1;
+                    meta.clearErases();
+                    meta.setAppend(1);
                     auto cos    = ropeTable(1, S + i, headDim, false);
                     auto sin    = ropeTable(1, S + i, headDim, true);
                     auto out    = mod->onForward({h1, mask, cos, sin});

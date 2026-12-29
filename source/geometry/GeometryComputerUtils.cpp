@@ -155,6 +155,11 @@ ErrorCode GeometryComputerUtils::shapeComputeAndGeometryTransform(
     // Size Compute and compute Const
     for (int i=0; i<infos.size(); ++i) {
         auto& info = infos[i];
+        // Unlike a standalone shape copy, scheduled geometry requires a concrete op.
+        if (nullptr == info.op) {
+            MNN_ERROR("Missing op at pipeline index %d\n", i);
+            return COMPUTE_SIZE_ERROR;
+        }
         auto& cmdBufferVir = info.executeBuffer;
         auto& tempBuffer = info.cacheBuffer;
         // TODO: Optimize
@@ -251,7 +256,7 @@ ErrorCode GeometryComputerUtils::shapeComputeAndGeometryTransform(
                     res = geo->onCompute(info.op, info.inputs, info.outputs, geoContext, tempBuffer);
                 }
                 if (!res) {
-                    MNN_ERROR("Const Folder Error in geometry for %s\n", info.op->name()->c_str());
+                    MNN_ERROR("Const Folder Error in geometry for %s\n", info.op->name() ? info.op->name()->c_str() : "");
                     return NOT_SUPPORT;
                 }
             }
@@ -262,6 +267,26 @@ ErrorCode GeometryComputerUtils::shapeComputeAndGeometryTransform(
                     TensorUtils::getDescribe(t)->memoryType = Tensor::InsideDescribe::MEMORY_BACKEND;
                 }
             }
+            struct ResizeScopeGuard {
+                Backend* backend;
+                bool active = true;
+                explicit ResizeScopeGuard(Backend* bn) : backend(bn) { backend->onResizeBegin(); }
+                ErrorCode end() {
+                    if (!active) {
+                        return NO_ERROR;
+                    }
+                    active = false;
+                    return backend->onResizeEnd();
+                }
+                ~ResizeScopeGuard() {
+                    if (active) {
+                        backend->onResizeEnd();
+                    }
+                }
+            };
+            // Keep DeferBufferAllocator nodes alive across all commands in this const-folding batch
+            // until the execution loop below finishes running them.
+            ResizeScopeGuard resizeGuard(backupBackend.get());
             for (auto& cp : cmdBufferVir.command) {
                 auto& c = *cp;
                 std::shared_ptr<BufferStorage> tmpStorge;
@@ -279,7 +304,6 @@ ErrorCode GeometryComputerUtils::shapeComputeAndGeometryTransform(
                     MNN_ERROR("Const Folder Error for %s\n", info.op->name() ? info.op->name()->c_str() : "");
                     return NO_EXECUTION;
                 }
-                backupBackend->onResizeBegin();
                 for (auto t : c.outputs) {
                     auto des = TensorUtils::getDescribeOrigin(t);
                     TensorUtils::setLinearLayout(t);
@@ -293,10 +317,10 @@ ErrorCode GeometryComputerUtils::shapeComputeAndGeometryTransform(
                 if (NO_ERROR != code) {
                     return NOT_SUPPORT;
                 }
-                code = backupBackend->onResizeEnd();
-                if (NO_ERROR != code) {
-                    return NOT_SUPPORT;
-                }
+            }
+            auto resizeCode = resizeGuard.end();
+            if (NO_ERROR != resizeCode) {
+                return NOT_SUPPORT;
             }
         }
         for (auto& cp : cmdBufferVir.command) {
@@ -321,6 +345,15 @@ ErrorCode GeometryComputerUtils::shapeComputeAndGeometryTransform(
             }
             info.computeCache.needExecuteConst = dirty;
             if (dirty) {
+                if (!needCompute) {
+                    // Another const-folded op may have reset the defer allocator since the last resize.
+                    backupBackend->onResizeBegin();
+                    auto resizeCode = cp->execution->onResize(c.inputs, c.outputs);
+                    auto endCode = backupBackend->onResizeEnd();
+                    if (NO_ERROR != resizeCode || NO_ERROR != endCode) {
+                        return NOT_SUPPORT;
+                    }
+                }
                 backupBackend->onExecuteBegin();
                 if (cpuRuntime->pCurrentStatus != NO_ERROR) {
                     return (ErrorCode)cpuRuntime->pCurrentStatus;
@@ -475,6 +508,30 @@ std::shared_ptr<Command> GeometryComputerUtils::makeBinary(int type, Tensor* inp
     cmd.outputs = {output};
     cmd.op      = flatbuffers::GetRoot<Op>(cmd.buffer->buffer());
     return cmdP;
+}
+
+Tensor* GeometryComputerUtils::normalizeNegativeIndices(const Op* op, Tensor* indices, int axisLen,
+                                                        GeometryComputer::Context& context, CommandBuffer& res) {
+    auto count = indices->elementSize();
+    if (count == 0) {
+        return indices;
+    }
+    std::shared_ptr<Tensor> normalized(Tensor::createDevice<int>({count}));
+    std::shared_ptr<Tensor> negativeMask(Tensor::createDevice<int>({count}));
+    std::shared_ptr<Tensor> shifted(Tensor::createDevice<int>({count}));
+    auto zeroConst = context.allocConst(op, {}, halide_type_of<int>());
+    zeroConst->host<int>()[0] = 0;
+    auto axisLenConst = context.allocConst(op, {}, halide_type_of<int>());
+    axisLenConst->host<int>()[0] = axisLen;
+    res.command.emplace_back(makeBinary(BinaryOpOperation_LESS, indices, zeroConst.get(), negativeMask.get()));
+    res.command.emplace_back(makeBinary(BinaryOpOperation_ADD, indices, axisLenConst.get(), shifted.get()));
+    flatbuffers::FlatBufferBuilder builder;
+    OpBuilder opBuilder(builder);
+    opBuilder.add_type(OpType_Select);
+    builder.Finish(opBuilder.Finish());
+    res.command.emplace_back(makeCommand(builder, {negativeMask.get(), shifted.get(), indices}, {normalized.get()}));
+    res.extras.insert(res.extras.end(), {normalized, negativeMask, shifted});
+    return normalized.get();
 }
 
 std::shared_ptr<Command> GeometryComputerUtils::makeReduce(ReductionType type, Tensor* input0, Tensor* output, int axis) {

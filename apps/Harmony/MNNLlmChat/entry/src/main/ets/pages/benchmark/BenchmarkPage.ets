@@ -7,7 +7,7 @@ import { image } from '@kit.ImageKit';
 import pasteboard from '@ohos.pasteboard';
 import { ModelPickerSheet } from '../../components/ModelPickerSheet';
 import { ModelRepository } from '../../data/ModelRepository';
-import { ModelRecord, ModelState, RuntimeBackendType } from '../../domain/AppTypes';
+import { ModelRecord, ModelState, RuntimeBackendType, runtimeBackendLabel } from '../../domain/AppTypes';
 import { AppInitializer } from '../../services/AppInitializer';
 import { BenchmarkService, BenchmarkSummary } from '../../services/BenchmarkService';
 import { GenerationCoordinator, NativeBenchmarkSample } from '../../services/GenerationCoordinator';
@@ -341,13 +341,16 @@ export struct BenchmarkPage {
               .fontSize(14)
               .layoutWeight(1)
             Select([
+              { value: 'CPU' },
               { value: 'OpenCL' },
-              { value: 'CPU' }
+              { value: 'CANN (NPU)' }
             ])
-              .selected(this.backendType === RuntimeBackendType.OPENCL ? 0 : 1)
+              .selected(this.backendType === RuntimeBackendType.CANN ? 2 :
+                (this.backendType === RuntimeBackendType.OPENCL ? 1 : 0))
               .enabled(!this.running)
               .onSelect((index: number) => {
-                this.backendType = index === 0 ? RuntimeBackendType.OPENCL : RuntimeBackendType.CPU;
+                this.backendType = index === 2 ? RuntimeBackendType.CANN :
+                  (index === 1 ? RuntimeBackendType.OPENCL : RuntimeBackendType.CPU);
                 this.summary = new BenchmarkSummary();
               })
           }
@@ -428,7 +431,7 @@ export struct BenchmarkPage {
 
         if (this.summary.samples.length > 0) {
           Column({ space: 9 }) {
-            Text(`${this.summary.backendType === RuntimeBackendType.OPENCL ? 'OpenCL' : 'CPU'} · ` +
+            Text(`${runtimeBackendLabel(this.summary.backendType)} · ` +
               (this.summary.canceled ? tr('测试已停止') : tr('测试完成')))
               .fontSize(18)
               .fontWeight(FontWeight.Bold)
@@ -546,57 +549,9 @@ export struct BenchmarkPage {
         .borderRadius(14)
         .margin({ left: 16, right: 16 })
 
-        if (this.summary.samples.length > 0) {
-          Column({ space: 9 }) {
-            Text(tr('排行榜'))
-              .fontSize(18)
-              .fontWeight(FontWeight.Bold)
-              .width('100%')
-            Row({ space: 10 }) {
-              Text(tr('用户 ID'))
-                .fontSize(14)
-                .fontColor($r('app.color.text_body'))
-              TextInput({ text: this.userIdText, placeholder: tr('排行榜用户 ID') })
-                .layoutWeight(1)
-                .height(38)
-                .fontSize(13)
-                .enabled(!this.submitting)
-                .onChange((value: string) => this.userIdText = value)
-            }
-            .width('100%')
-            Text(tr('仅提交预填充/解码速度和峰值内存，不包含聊天内容。'))
-              .fontSize(11)
-              .fontColor($r('app.color.text_tertiary'))
-              .width('100%')
-            Row({ space: 10 }) {
-              Button(tr('提交成绩'))
-                .layoutWeight(1)
-                .height(38)
-                .fontSize(13)
-                .enabled(!this.submitting)
-                .onClick(() => this.submitScore())
-              Button(tr('查询排名'))
-                .layoutWeight(1)
-                .height(38)
-                .fontSize(13)
-                .backgroundColor($r('app.color.brand_tint'))
-                .fontColor($r('app.color.brand'))
-                .enabled(!this.submitting)
-                .onClick(() => this.queryRank())
-            }
-            .width('100%')
-            if (this.leaderboardMessage) {
-              Text(this.leaderboardMessage)
-                .fontSize(12)
-                .fontColor(this.leaderboardFailed ? $r('app.color.danger') : $r('app.color.success'))
-                .width('100%')
-            }
-          }
-          .padding(16)
-          .backgroundColor($r('app.color.surface'))
-          .borderRadius(14)
-          .margin({ left: 16, right: 16 })
-        }
+        // Leaderboard submission/rank UI is hidden: the public Gradio space now rejects
+        // anonymous API calls (HTTP 401), so the buttons would always fail. Restore this
+        // card once the backend re-opens anonymous access (see LeaderboardService).
 
         if (this.error) {
           Text(`${tr('错误：')}${this.error}`)

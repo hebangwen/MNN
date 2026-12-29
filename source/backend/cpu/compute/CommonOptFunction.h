@@ -203,6 +203,7 @@ void MNNAxByClampBroadcastUnit(float* C, const float* A, const float* B, size_t 
 // dim: 4-element, sizeDW, sizeDH, strideSW, strideDH
 void MNNTranspose32Bit(int32_t* dstO, const int32_t* srcO, int32_t* dim); // not C4
 void MNNTranspose16Bit(int16_t* dstO, const int16_t* srcO, int32_t* dim); // not C4
+void MNNFp16ToFp32(const int16_t* src, float* dst, size_t size);
 
 void MNNVectorTop1Float(float* input, float* maxValue, int32_t* maxIndex, size_t inputCountUnit);
 void MNNVectorTop1Int32(int32_t* input, int32_t* maxValue, int32_t* maxIndex, size_t inputCountUnit);
@@ -340,6 +341,10 @@ struct CoreFunctions {
     bool supportFp16FML = false;
 #endif
     bool supportRVV = false;
+    // The backend captures the two gate/up projections as children and fuses
+    // them itself (e.g. a matrix-extension backend). Keeping them split avoids
+    // hiding them inside a merged IndexedLinear op.
+    bool supportFusedGateUpCapture = false;
     int smeCoreNumber = 0;
     // Performance-cluster core count; 0 means unknown / not applicable.
     int perfCoreNumber = 0;
@@ -476,6 +481,8 @@ struct CoreFunctions {
                                size_t biasNumber);
     void (*MNNGridSampleComputeCord)(float* dst, const float* src, size_t inH, size_t inW, size_t outH, size_t outW,
                                      bool alignCorners);
+    void (*MNNGridSampleComputeCordReflect)(float* dst, const float* src, const int* sizes, int dims, size_t area,
+                                            bool alignCorners) = nullptr;
     void (*MNNGridSampleInterp)(float* outputPtr, const float* inputPtr, const float* cordPtr, size_t inH, size_t inW,
                                 size_t outW, size_t channelCUnit, size_t inOffset, size_t outOffset, bool sampleMode,
                                 bool padMode);
@@ -538,7 +545,7 @@ struct CoreFunctions {
     void (*MNNPoolingMaxWithRedice)(const void* channelInput, int inputWidth, int inputHeight, void* channelOutput,
                                     int outputWidth, int outputHeight, int kernelWidth, int kernelHeight,
                                     int strideWidth, int strideHeight, int padWidth, int padHeight, int padType,
-                                    int countType, int* RediceOutput);
+                                    int countType, int* RediceOutput, int channelBase);
     // ImageProcess Funtions
     void (*MNNRGBAToBGRA)(const unsigned char* source, unsigned char* dest, size_t count);
     void (*MNNNV21ToRGBA)(const unsigned char* source, unsigned char* dest, size_t count);
@@ -612,6 +619,8 @@ struct CoreFunctions {
 
     MatmulRelatedFunctions int8MatmulRelatedFunctions;
     MatmulRelatedFunctions arm82MatmulRelatedFunctions;
+    void (*MNNAes128CtrXor)(uint8_t* data, size_t size, const uint8_t* roundKeys, uint64_t offset,
+                            uint64_t domain) = nullptr;
     bool kvUpdateConcurrent = false;
     uint32_t isaMask = 0; // ARM dispatch features enabled by this build and runtime.
     const CPUExtension* extension = nullptr;

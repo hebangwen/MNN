@@ -19,16 +19,42 @@ class OnnxLogSoftmaxTransform : public OnnxExtraManager::Transform {
 public:
     virtual EXPRP onExecute(EXPRP expr) const override {
         MNN_THROW_CHECK(expr->inputs().size() == 1, "Onnx LogSoftmax needs one inputs.");
+        int axis = -1, opsetVersion = 13;
+        bool hasAxis = false;
         auto attrs = expr->get()->main_as_Extra()->attr();
-        auto it    = std::find_if(attrs->begin(), attrs->end(),
-                               [](const Attribute *attr) { return attr->key()->str() == "axis"; });
-        MNN_ASSERT(it != attrs->end());
-        int axis = it->i();
-
-        VARP x           = expr->inputs()[0];
+        if (attrs != nullptr) {
+            for (int i = 0; i < attrs->size(); ++i) {
+                auto attr = attrs->GetAs<Attribute>(i);
+                if (attr->key()->str() == "axis") {
+                    axis = attr->i();
+                    hasAxis = true;
+                } else if (attr->key()->str() == "onnx_opset_version") {
+                    opsetVersion = attr->i();
+                }
+            }
+        }
+        if (!hasAxis && opsetVersion < 13) {
+            axis = 1;
+        }
+        VARP x = expr->inputs()[0];
+        auto shape = _Shape(x, true);
+        bool flatten = opsetVersion < 13 && axis != -1;
+        if (flatten) {
+            std::unique_ptr<OpT> op(new OpT);
+            op->type = OpType_Flatten;
+            op->main.type = OpParameter_Flatten;
+            op->main.value = new FlattenT;
+            op->main.AsFlatten()->endAxis = 0;
+            op->main.AsFlatten()->axis = axis;
+            x = Variable::create(Expr::create(op.get(), {x}));
+            axis = -1;
+        }
         VARP max         = _ReduceMax(x, {axis}, true);
         VARP sum         = _ReduceSum(_Exp(x - max), {axis}, true);
         VARP log         = x - max - _Log(sum);
+        if (flatten) {
+            log = _Reshape(log, shape);
+        }
         auto log_softmax = log->expr().first;
         log_softmax->setName(expr->name());
         return log_softmax;
@@ -43,22 +69,27 @@ public:
         MNN_THROW_CHECK(expr->outputSize() == 1, "MNN SoftmaxCrossEntropyLoss only support 1 output\n");
 
         int ignore_index = -1;
+        bool hasIgnoreIndex = false;
         std::string reduction = "mean";
         auto attrs = expr->get()->main_as_Extra()->attr();
         for (auto it = attrs->begin(); it != attrs->end(); ++it) {
             if (it->key()->str() == "ignore_index") {
                 ignore_index = it->i();
+                hasIgnoreIndex = true;
             } else if (it->key()->str() == "reduction") {
                 reduction = it->s()->str();
             }
         }
         auto shape = _Shape(inputs[0], true), oneV = _Unsqueeze(_Scalar<int>(1), {0}), classes = _Slice(shape, oneV, oneV);
         auto mask = _OneHot(inputs[1], classes, _Scalar<float>(1), _Scalar<float>(0), 1);
-        mask = mask * _Cast<float>(_Unsqueeze(_NotEqual(inputs[1], _Scalar<int>(ignore_index)), {1}));
+        auto valid = _NotEqual(inputs[1], _Scalar<int>(ignore_index));
+        mask = mask * _Cast<float>(_Unsqueeze(valid, {1}));
         
         auto log_prob = inputs[0];
         if (expr->get()->main_as_Extra()->type()->str() == "SoftmaxCrossEntropyLoss") {
-            log_prob = _Log(_Softmax(inputs[0], 1));
+            // Keep the target log probability finite even when its softmax probability underflows.
+            auto shifted = inputs[0] - _ReduceMax(inputs[0], {1}, true);
+            log_prob = shifted - _Log(_ReduceSum(_Exp(shifted), {1}, true));
         }
         auto temp = log_prob;
         VARP weight(nullptr);
@@ -73,6 +104,9 @@ public:
         } else if (reduction == "mean") {
             if (inputs.size() == 3) {
                 output = _ReduceSum(output) / _ReduceSum(weight * mask);
+            } else if (hasIgnoreIndex) {
+                // Ignored labels do not contribute to the mean denominator.
+                output = _ReduceSum(output) / _ReduceSum(_Cast<float>(valid));
             } else {
                 output = _ReduceMean(output);
             }

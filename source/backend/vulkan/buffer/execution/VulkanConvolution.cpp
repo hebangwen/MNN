@@ -13,6 +13,9 @@
 #include "VulkanConv1x1CoopAFP16.hpp"
 #include "VulkanConv1x1CoopA8.hpp"
 #include "VulkanConv1x1General.hpp"
+#ifdef MNN_VULKAN_NX
+#include "VulkanConv1x1NX.hpp"
+#endif
 #include <algorithm>
 namespace MNN {
 int VulkanConvolutionCommon::gImage2ColLocal = 256;
@@ -635,6 +638,9 @@ public:
             } else {
                 quanWeight = ConvolutionCommon::load(op, backend, true);
             }
+            if (!quanWeight) {
+                return nullptr;
+            }
             if (quanWeight->weight.get() != nullptr) {
                 useInt8Conv = true;
                 srcCount = inputs[0]->channel();
@@ -684,6 +690,11 @@ public:
                         return VulkanConv1x1Split::create(extra, convCommonParam, biasPtr, srcCount, outputCount,
                                                           channels, quanWeight);
                     }
+#ifdef MNN_VULKAN_NX
+                    if (VulkanConv1x1NX::supported(extra, convCommonParam, quanWeight.get(), srcCount, outputCount)) {
+                        return new VulkanConv1x1NX(extra, convCommonParam, biasPtr, srcCount, outputCount, quanWeight);
+                    }
+#endif
                     // CoopMat path only supports int4/int8 weight. For 2/3-bit, go to
                     // VulkanConv1x1General which has the native int2/int3 packed path.
                     const bool isLowBit23 = (quanWeight != nullptr)

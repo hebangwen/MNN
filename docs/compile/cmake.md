@@ -42,6 +42,7 @@ MNN使用CMake构建项目，CMake中的宏定义列表如下：
 | MNN_JNI              | 是否构建MNN的JNI支持，默认为`OFF` |
 | MNN_METAL            | 是否构建`Metal`后端，默认为`OFF` |
 | MNN_METAL_TENSOR     | 是否启用`Metal Tensor`接口，该宏仅在`MNN_METAL=ON`时生效，默认为`ON` |
+| MNN_METAL_FP8 | 默认 `ON`，仅在 Apple 平台启用 Metal 时生效。Metal 原生 FP8 计算和 E4M3 KV 缓存还需开启 `MNN_METAL_TENSOR`。设置 `-DMNN_METAL_FP8=OFF` 可同时移除 E4M3 权重解码，保留普通 Tensor 和 INT4/INT8 路径。直接配置 Xcode 预处理宏时，关闭此功能需移除该宏，定义为 `0` 仍会被视为开启。 |
 | MNN_METAL_OP_PROFILE | 是否启用`Metal`后端的逐算子GPU耗时profiling，该宏仅在`MNN_METAL=ON`时生效，默认为`OFF` |
 | MNN_METAL_COMPRESS_SHADER_SOURCE | Metal 的 CMake 构建默认 `ON`：构建时压缩内嵌 shader，首次使用时解压。只在启用 Metal 压缩时需要 Python 3.6+；可显式设为 `OFF` 保留明文。[新增 shader 的写法](embedded_sources.md#新增-metal-shader) |
 | MNN_OPENCL           | 是否构建`OpenCL`后端，默认为`OFF` |
@@ -66,11 +67,13 @@ MNN使用CMake构建项目，CMake中的宏定义列表如下：
 | MNN_QNN_ONLINE_FINALIZE | 在`MNN_QNN`开启的基础上,是否构建在线编译模式的QNN后端，默认为`ON` |
 | MNN_QNN_CONVERT_MODE | 在`MNN_QNN`开启的基础上,是否构建Convert模式的QNN后端，默认为`OFF` |
 | MNN_QNN_OFFLINE_CONTEXT | 是否构建按 Session 显式启用的 QNN Context 离线模型兼容能力，默认为`OFF` |
-| MNN_NPU_BACKENDS_SHARED | 是否将已启用的 QNN、NeuroPilot、HiAI 后端构建为各自独立的显式加载插件，默认为`OFF` |
+| MNN_NPU_BACKENDS_SHARED | 是否将已启用的 QNN、Hexagon、NeuroPilot、HiAI、CANN 后端构建为各自独立的显式加载插件，默认为`OFF` |
 | MNN_RKNN             | 是否构建`RKNN`运行时与模型转换支持，依赖`MNN_WITH_PLUGIN=ON`和`RKNN_API_INCLUDE_DIR`，默认为`OFF` |
 | MNN_HEXAGON          | 是否构建高通`Hexagon DSP`后端，默认为`OFF` ，使用说明见 `source/backend/hexagon/README.md` |
 | MNN_HEXAGON_ASAN     | 是否开启Hexagon后端内部内存一致性检查，该宏仅在`MNN_HEXAGON=ON`时生效，默认为`OFF` |
 | MNN_HEXAGON_APP_POWER_HOLD | 是否在命令flush之间保持DSP电源投票并在空闲后释放（面向App进程），该宏仅在`MNN_HEXAGON=ON`时生效，默认为`OFF` |
+| MNN_CANN             | 是否构建华为麒麟`CANN / AscendC` NPU后端，默认为`OFF`，使用说明见 `source/backend/cann/README.md` |
+| MNN_CANN_EMBED_OMC   | 是否将预编译的AscendC VM `.omc`字节码内嵌进`MNN_CANN`库中（关闭时由运行时外部按需加载`.omc`），默认为`ON` |
 | MNN_NEUROPILOT            | 是否构建MLA的`NPU`离线转换后端或执行插件，默认为`OFF`  |
 | MNN_NPU            | 是否构建HIAI的`NPU`后端，默认为`OFF`  |
 | MNN_USE_SPARSE_COMPUTE | 是否使用稀疏计算，默认为`ON` |
@@ -108,6 +111,7 @@ MNN使用CMake构建项目，CMake中的宏定义列表如下：
 | MNN_SUPPORT_SUB4BIT_WEIGHT | 是否构建低内存模式下针对 2/3-bit 权值优化的 CPU、Metal、OpenCL、Vulkan 路径，默认为`OFF`；关闭后 2/3-bit 模型使用通用 8-bit 权值路径，仍保留 4-bit 优化 |
 | MNN_SUPPORT_RENDER   | 是否支持图形渲染相关算子实现，默认为 `OFF` |
 | MNN_SUPPORT_TRANSFORMER_FUSE | 是否支持Fuse Transformer相关OP实现，默认为 `OFF` |
+| MNN_EXPERT_STREAMING | 是否编译 MoE 专家权重卸载支持，默认为 `OFF`。开启时自动启用 `MNN_SUPPORT_TRANSFORMER_FUSE`，依赖 POSIX 文件 I/O，不支持 Windows。支持 Metal 和 OpenCL Buffer（`MNN_OPENCL_SIZE_CUT=OFF`）。运行时还需设置 `"expert_offload": true`，详见 [MoE 专家卸载](../transformers/llm.md#moe-专家卸载)。 |
 | MNN_GATED_RMS_NORM   | 是否启用 GatedRMSNorm 的 Metal 原生融合 kernel，默认为 `ON` 。仅在 MNN_SUPPORT_TRANSFORMER_FUSE 打开时生效；关闭时仅去掉原生 kernel，shape 推导与 geometry 兜底分解（LayerNorm+SILU+MUL）仍然可用，含该算子的模型可正常运行 |
 | MNN_BUILD_LLM        | 是否构建基于MNN的llm库和demo，默认为`OFF` ，打开时 MNN_LOW_MEMORY , MNN_SUPPORT_TRANSFORMER_FUSE 对应开启|
 | MNN_BUILD_LLM_OMNI | 编译 LLM 多模态推理（图像、音频），默认 `OFF`。开启时一并启用 OpenCV、IMGCODECS 和 AUDIO；关闭时仍可单独使用 OpenCV 或 AUDIO。 |

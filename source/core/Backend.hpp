@@ -15,26 +15,38 @@
 #include "Command.hpp"
 #include "NonCopyable.hpp"
 #include "BufferAllocator.hpp"
+#include <memory>
+#include <utility>
+#include <vector>
 #include <future>
 #include <atomic>
 
 namespace MNN {
 
 struct Op;
+struct ModuleContext;
+
 class Execution;
+class WeightStreamingResource;
+struct ExpertWeightLayout;
 
 class Runtime;
 class Backend;
+class Tensor;
 struct AttentionConfig {
     enum class Quant : int { None, Int8, TQ3, TQ4 };
     Quant keyCacheQuantMode = Quant::None;
     Quant valueCacheQuantMode = Quant::None;
     bool useFlashAttention = true;
+    bool useFp8KVCache = false;
 
     static AttentionConfig parseAttentionOption(int option) {
         AttentionConfig config;
         config.useFlashAttention = option / 8 == 1;
         const int mode = option % 8;
+#ifdef MNN_METAL_FP8
+        config.useFp8KVCache = mode == 7;
+#endif
         if (mode > 0 && mode <= 6) {
             config.keyCacheQuantMode = mode <= 2 ? Quant::Int8 : mode <= 4 ? Quant::TQ3 : Quant::TQ4;
             if (mode % 2 == 0) {
@@ -45,6 +57,7 @@ struct AttentionConfig {
     }
 
     bool quantizedKVCache() const {
+        // The Metal E4M3 preference does not require quantization on other execution paths.
         return keyCacheQuantMode != Quant::None || valueCacheQuantMode != Quant::None;
     }
 };
@@ -97,6 +110,8 @@ struct RuntimeHint {
     // per single SME core is six times that of NEON,
     //while during the Decode stage it is the same (1×).
     int divisionRatio = 41;
+
+    FloatFormat floatComputeFormat = FloatFormat::Auto;
 };
 /** abstract backend */
 struct Command;
@@ -152,13 +167,15 @@ public:
     };
 
 public:
+    enum class StateBinding : uint8_t { Session, GraphIO };
+
     /**
      * @brief initializer.
      * @param type  forward type.
+     * @param binding  whether state is owned by the session or passed through graph I/O.
      */
-    Backend(MNNForwardType type) : mType(type) {
-        // nothing to do
-    }
+    Backend(MNNForwardType type, StateBinding binding = StateBinding::Session) : mType(type), mStateBinding(binding) {}
+    StateBinding stateBinding() const { return mStateBinding; }
 
     /**
      * @brief deinitializer.
@@ -293,18 +310,23 @@ public:
     }
 
 public:
-    void* getMetaPtr() {
-        return mMetaPtr;
+    const std::shared_ptr<const ModuleContext>& getModuleContext() const {
+        return mModuleContext;
     }
-    void setMetaPtr(void* ptr) {
-        mMetaPtr = ptr;
+    void setModuleContext(std::shared_ptr<const ModuleContext> context) {
+        mModuleContext = std::move(context);
     }
     // path of the NPU model directory
     std::string pNPUModelDirPath = ".";
 
+#ifdef MNN_EXPERT_STREAMING
+    virtual WeightStreamingResource* onCreateWeightStreamingResource() { return nullptr; }
+#endif
+
 private:
     const MNNForwardType mType;
-    void* mMetaPtr = nullptr;
+    const StateBinding mStateBinding;
+    std::shared_ptr<const ModuleContext> mModuleContext;
 };
 
 /** Each backend belong to a runtime*/
@@ -426,8 +448,12 @@ public:
     // Returns -1.0f if profiling is not supported or not enabled.
     virtual float onGetLastGpuTimeMs() const { return -1.0f; }
 
-    // TODO: Move to Backend
-    void* pMeta = nullptr;
+#ifdef MNN_EXPERT_STREAMING
+    virtual ErrorCode onGetExpertWeightLayout(const BackendConfig& config, ExpertWeightLayout& layout) const {
+        return NOT_SUPPORT;
+    }
+#endif
+
 private:
     std::future<int> mFuture;
     RuntimeHint mHint;
